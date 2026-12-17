@@ -29,8 +29,6 @@ jobs:
         with:
           packages: platform-tools
 
-      # API 37 is not currently published in the runner's SDK repository.
-      # Compile against API 36 for this diagnostic build; app targetSdk stays unchanged.
       - name: Select available compile SDK
         run: |
           sed -i 's/compileSdkVersion = 37/compileSdkVersion = 36/' build.gradle
@@ -39,17 +37,16 @@ jobs:
         run: |
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.13846066"
 
-      - name: Use runner-provided JDK and CI memory limits
+      - name: Configure runner JDK and build memory
         run: |
-          # Remove workstation-specific Java paths; setup-java exports JAVA_HOME.
           sed -i '/^org.gradle.java.home=/d; /^org.gradle.java.installations.paths=/d' gradle.properties
-          # The repository's local 256 MiB Metaspace cap is too small for Kotlin compilation.
           sed -i 's/-Xmx896m -XX:MaxMetaspaceSize=256m/-Xmx3g -XX:MaxMetaspaceSize=1g/' gradle.properties
+          echo "Effective Gradle JVM args: $(grep '^org.gradle.jvmargs=' gradle.properties)"
 
       - name: Build debug APK
         run: |
           chmod +x ./gradlew
-          ./gradlew --no-daemon assembleDebug :Bcore:assembleDebug
+          ./gradlew --no-daemon --max-workers=1 assembleDebug :Bcore:assembleDebug
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
