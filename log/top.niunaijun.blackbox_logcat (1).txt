@@ -1,9 +1,44 @@
 --------- beginning of main
-12-17 15:03:02.478  9827  9827 I libc    : SetHeapTaggingLevel: tag level set to 0
-12-17 15:03:02.482  9827  9827 I Zygote  : Process 9827 created for top.niunaijun.blackbox:black
-12-17 15:03:02.483  9827  9827 I .blackbox:black: Late-enabling -Xcheck:jni
-12-17 15:03:02.483  9827  9827 I .blackbox:black: key_suspend: WaitForThreadCritical
-12-17 15:03:02.507  9827  9827 I .blackbox:black: key_suspend: WaitForThreadCritical
-12-17 15:03:02.507  9827  9827 I .blackbox:black: Using generational CollectorTypeCC GC.
-12-17 15:03:02.522  9827  9827 E libbinder.Binder: BBinder_init Processname  <pre-initialized>  
-12-17 15:03:02.522  9827  9827 E libbinder.Binder: BBinder_init hasGetProcessName  <pre-initialized>
+12-17 16:19:28.035 32376 32376 I .blackbox:black: key_suspend: WaitForThreadCritical
+12-17 16:19:28.035 32376 32376 I .blackbox:black: Using generational CollectorTypeCC GC.
+12-17 16:19:28.052 32376 32376 E libbinder.Binder: BBinder_init Processname  <pre-initialized>  
+12-17 16:19:28.052 32376 32376 E libbinder.Binder: BBinder_init hasGetProcessName  <pre-initialized>
+12-17 16:19:28.101 32376 32376 I HWUI    : Parse coeffs for /top.niunaijun.blackbox with space syetem(version 3)
+12-17 16:19:28.110 32376 32376 W SocialMediaCrashPrevention: Host context is null, attempting to recover
+12-17 16:19:28.110 32376 32376 I .blackbox:black: hiddenapi: Accessing hidden method Landroid/app/ActivityThread;->currentActivityThread()Landroid/app/ActivityThread; (runtime_flags=0, domain=platform, api=unsupported) from Ltop/niunaijun/blackbox/utils/SocialMediaAppCrashPrevention; (domain=app, TargetSdkVersion=28) using reflection: allowed
+12-17 16:19:28.110 32376 32376 I .blackbox:black: hiddenapi: Accessing hidden method Landroid/app/ActivityThread;->getSystemContext()Landroid/app/ContextImpl; (runtime_flags=0, domain=platform, api=unsupported) from Ltop/niunaijun/blackbox/utils/SocialMediaAppCrashPrevention; (domain=app, TargetSdkVersion=28) using reflection: allowed
+12-17 16:19:28.123 32376 32376 E NativeCore: found symbol _ZN3artL32VMRuntime_setHiddenApiExemptionsEP7_JNIEnvP7_jclassP13_jobjectArray.__uniq.192290207011039899038504097525495887768 by short _ZN3artL32VMRuntime_setHiddenApiExemptionsEP7_JNIEnvP7_jclassP13_jobjectArray
+12-17 16:19:28.126 32376 32376 W BlackBoxCore: Could not access ResourcesManager overlay field: No field mDisableOverlayLoading in class Landroid/app/ResourcesManager; (declaration of 'android.app.ResourcesManager' appears in /system/framework/framework.jar)
+12-17 16:19:28.126 32376 32376 W BlackBoxCore: Could not access WindowManager leak field: No field mIgnoreWindowLeaks in class Landroid/view/WindowManager; (declaration of 'android.view.WindowManager' appears in /system/framework/framework.jar!classes4.dex)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: Failed to get WorkManager instance
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: java.lang.reflect.InvocationTargetException
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at java.lang.reflect.Method.invoke(Native Method)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at top.niunaijun.blackbox.fake.service.WorkManagerProxy.getWho(WorkManagerProxy.java:30)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at top.niunaijun.blackbox.fake.hook.ClassInvocationStub.injectHook(ClassInvocationStub.java:45)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at top.niunaijun.blackbox.fake.hook.HookManager.injectAll(HookManager.java:256)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at top.niunaijun.blackbox.fake.hook.HookManager.init(HookManager.java:227)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at top.niunaijun.blackbox.BlackBoxCore.doAttachBaseContext(BlackBoxCore.java:966)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at top.niunaijun.blackboxa.view.main.BlackBoxLoader.attachBaseContext(BlackBoxLoader.kt:226)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at top.niunaijun.blackboxa.app.AppManager.doAttachBaseContext(AppManager.kt:45)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at top.niunaijun.blackboxa.app.App.attachBaseContext(App.kt:43)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at android.app.Application.attach(Application.java:396)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at android.app.Instrumentation.newApplication(Instrumentation.java:1377)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at android.app.LoadedApk.makeApplicationInner(LoadedApk.java:1693)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at android.app.LoadedApk.makeApplicationInner(LoadedApk.java:1619)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at android.app.ActivityThread.handleBindApplication(ActivityThread.java:9545)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at android.app.ActivityThread.-$$Nest$mhandleBindApplication(ActivityThread.java:0)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:3304)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at android.os.Handler.dispatchMessageImpl(Handler.java:147)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at android.os.Handler.dispatchMessage(Handler.java:129)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at android.os.Looper.loopOnce(Looper.java:316)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at android.os.Looper.loop(Looper.java:422)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at android.app.ActivityThread.main(ActivityThread.java:10946)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at java.lang.reflect.Method.invoke(Native Method)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:620)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:1010)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: Caused by: java.lang.IllegalStateException: WorkManager is not initialized properly.  You have explicitly disabled WorkManagerInitializer in your manifest, have not manually called WorkManager#initialize at this point, and your Application does not implement Configuration.Provider.
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at androidx.work.impl.WorkManagerImpl.getInstance(WorkManagerImpl.java:158)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	at androidx.work.WorkManager.getInstance(WorkManager.java:184)
+12-17 16:19:28.213 32376 32376 W WorkManagerProxy: 	... 24 more
+12-17 16:19:28.213 32376 32376 E GmsProxy: Failed to get gms service binder
+12-17 16:19:28.225 32376 32376 W BBoxTrace: 12-17 16:19:28.224 [NATIVE] [CAM] ICameraServiceProxy injected

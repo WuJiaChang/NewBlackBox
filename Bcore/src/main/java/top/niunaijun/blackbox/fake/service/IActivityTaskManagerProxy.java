@@ -51,4 +51,15 @@ public class IActivityTaskManagerProxy extends BinderInvocationStub {
             return method.invoke(who, args);
         }
     }
+
+    /** 20261217: Activity.finish() 在 Android 14+ 直接走 ActivityTaskManager.finishActivity，
+     *  这里记录应用侧调用栈，定位 jklive 决定 EnvUnsafeQuit 的 SDK 代码位置。 */
+    @ProxyMethod("finishActivity")
+    public static class FinishActivity extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            IActivityClientProxy.noteFinishCaller();
+            return method.invoke(who, args);
+        }
+    }
 }
