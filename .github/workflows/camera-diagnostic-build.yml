@@ -39,15 +39,17 @@ jobs:
         run: |
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.13846066"
 
-      - name: Use runner-provided JDK
+      - name: Use runner-provided JDK and CI memory limits
         run: |
           # Remove workstation-specific Java paths; setup-java exports JAVA_HOME.
           sed -i '/^org.gradle.java.home=/d; /^org.gradle.java.installations.paths=/d' gradle.properties
+          # The repository's local 256 MiB Metaspace cap is too small for Kotlin compilation.
+          sed -i 's/-Xmx896m -XX:MaxMetaspaceSize=256m/-Xmx3g -XX:MaxMetaspaceSize=1g/' gradle.properties
 
       - name: Build debug APK
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleDebug :Bcore:assembleDebug
+          ./gradlew --no-daemon assembleDebug :Bcore:assembleDebug
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
