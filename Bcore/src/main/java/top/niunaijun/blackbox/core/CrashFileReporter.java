@@ -1,0 +1,405 @@
+package top.niunaijun.blackbox.core;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.os.Process;
+import android.provider.MediaStore;
+
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.Map;
+
+import top.niunaijun.blackbox.utils.Slog;
+
+/**
+ * 落盘式"黑匣子"：把启动里程碑、Java 崩溃堆栈、System.exit 调用栈直接写入
+ * Download/logs/ 下的 trace 文件，每次写入立即 flush。
+ *
+ * 背景：App 内 logcat 采集线程随进程死亡，崩溃尾巴必然丢失；且普通 App 的
+ * logcat 读不到 system_server 的死亡报告。关键诊断信息必须绕开 logd 直接落盘。
+ *
+ * 解读规则（trace 文件结尾）：
+ *   [CRASH] + 堆栈        → Java 崩溃，堆栈即根因
+ *   [SHUTDOWN] + [EXIT-STACK] → 有代码调用了 System.exit()，EXIT-STACK 是凶手线程
+ *   只有 [MILE] 无后续     → native 崩溃或 SIGKILL，需要用 adb logcat -b all 看
+ */
+public final class CrashFileReporter {
+    private static final String TAG = "BBoxTrace";
+
+    private static final Object sLock = new Object();
+    private static PrintWriter sWriter;
+    private static String sTargetDesc = "(unopened)";
+    private static boolean sInstalled;
+    private static boolean sCrashLogged;
+
+    private CrashFileReporter() {
+    }
+
+    /** 尽早调用（handleBindApplication 入口）。可重复调用，仅首次生效。 */
+    public static void install(Context context) {
+        synchronized (sLock) {
+            if (sInstalled) {
+                return;
+            }
+            sInstalled = true;
+            openTarget(context);
+            installShutdownHook();
+            installUncaughtWrapper();
+        }
+        write(ts() + " [BOOT] CrashFileReporter installed, target=" + sTargetDesc
+                + " pid=" + Process.myPid() + " uid=" + Process.myUid());
+        write(ts() + " [VER] perm-loc-fix=20261217i (app-list-cold-start-fallback; no-runtime-query-permission)");
+        // SelfGuard：拦截加固壳自杀（爱加密 drisk 等 kill(self) 行为）+ 检测线程识别
+        try {
+            java.io.File base = context != null ? context.getExternalFilesDir(null) : null;
+            java.io.File logFile = null;
+            if (base != null) {
+                java.io.File dir = new java.io.File(base, "logs");
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                logFile = new java.io.File(dir, "native_log.txt");
+            }
+            top.niunaijun.blackbox.core.NativeCore.installSelfGuard(
+                    logFile != null ? logFile.getAbsolutePath() : null);
+        } catch (Throwable t) {
+            Slog.w(TAG, "installSelfGuard failed: " + t);
+        }
+        startLogcatFeeder();
+    }
+
+    /** :black 守护进程专用：只开 trace 文件（投递引擎/服务端日志的盲区补丁）。
+     *  不装 SelfGuard、不喂 logcat —— host 进程要安静。 */
+    public static void installServer(Context context) {
+        synchronized (sLock) {
+            if (sInstalled) {
+                return;
+            }
+            sInstalled = true;
+            openTarget(context);
+            installUncaughtWrapper();
+        }
+        write(ts() + " [BOOT] server-trace installed, target=" + sTargetDesc
+                + " pid=" + Process.myPid() + " uid=" + Process.myUid());
+        write(ts() + " [VER] perm-loc-fix=20261217i (app-list-cold-start-fallback; no-runtime-query-permission)");
+    }
+
+    /** 把客体 App 自己的日志（HTTP/网络/异常报错）喂进 trace，诊断 API 失败用。限流防爆文件。 */
+    private static void sLog(String s) {
+        try {
+            write(ts() + " [LOG] " + s);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ---- logcat 采集 v3（16e）----
+    // 教训：阻塞流式 logcat（exec "logcat -v threadtime"）在本机初始缓冲 dump 完就再无输出
+    // （子进程存活、无 EOF）。改为每 3 秒轮询 `logcat -d -t 500`（dump 模式每次都出内容），
+    // 行级去重（LRU 3000）防重复喂。
+    private static final java.util.List<java.lang.Process> sFeederProcs = new java.util.ArrayList<>();
+
+    private static void holdProc(java.lang.Process p) {
+        synchronized (sFeederProcs) {
+            if (sFeederProcs.size() > 64) {
+                sFeederProcs.remove(0);
+            }
+            sFeederProcs.add(p);
+        }
+    }
+
+    private static final int FEED_TOTAL_CAP = 6000;
+    private static int sFedTotal = 0;
+
+    private static final java.util.Map<String, Boolean> sFedLines =
+            java.util.Collections.synchronizedMap(
+                    new java.util.LinkedHashMap<String, Boolean>(512, 0.75f, false) {
+                        @Override
+                        protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> eldest) {
+                            return size() > 3000;
+                        }
+                    });
+
+    private static boolean feedKeep(String line, String pidTag) {
+        if (line.startsWith("---------")) {
+            return false;
+        }
+        if (line.contains("BBoxTrace") || line.contains("BBoxSelfGuard")) {
+            return false;
+        }
+        // 自家 hiddenapi 回音降噪（保留其他 .blackbox:black 行）
+        if (line.contains("hiddenapi: Accessing hidden method")) {
+            return false;
+        }
+        if (line.contains(pidTag) && (line.contains(" E ") || line.contains(" W "))) {
+            return true;
+        }
+        String lc = line.toLowerCase();
+        return lc.contains("camera") || lc.contains("jklive") || lc.contains("cmft")
+                || lc.contains("ijiami") || lc.contains("liveness") || lc.contains("人脸")
+                || lc.contains("认证") || lc.contains("okhttp") || lc.contains("http")
+                || lc.contains("ssl") || lc.contains("socket") || lc.contains("timeout")
+                || lc.contains("exception") || lc.contains("error") || lc.contains("fail")
+                || lc.contains("denied") || lc.contains("crash") || lc.contains("fatal")
+                || lc.contains("face") || lc.contains("verify") || lc.contains("toast");
+    }
+
+    private static int pollLogcat(String[] cmd, boolean crashBuf) {
+        int added = 0;
+        java.lang.Process proc = null;
+        java.io.BufferedReader r = null;
+        try {
+            proc = Runtime.getRuntime().exec(cmd);
+            holdProc(proc);
+            r = new java.io.BufferedReader(new java.io.InputStreamReader(proc.getInputStream()));
+            String line;
+            final String pidTag = " " + Process.myPid() + " ";
+            while ((line = r.readLine()) != null) {
+                if (sFedTotal >= FEED_TOTAL_CAP) {
+                    break;
+                }
+                if (!crashBuf) {
+                    if (line.contains("beginning of")) {
+                        continue;
+                    }
+                    if (!feedKeep(line, pidTag)) {
+                        continue;
+                    }
+                } else if (line.contains("beginning of")) {
+                    continue;
+                }
+                String cut = line.length() > 300 ? line.substring(0, 300) : line;
+                String key = (crashBuf ? "C|" : "M|") + cut;
+                synchronized (sFedLines) {
+                    if (sFedLines.containsKey(key)) {
+                        continue;
+                    }
+                    sFedLines.put(key, Boolean.TRUE);
+                }
+                sLog(crashBuf ? "CRASHBUF " + cut : cut);
+                added++;
+                sFedTotal++;
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (r != null) {
+                try {
+                    r.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (proc != null) {
+                try {
+                    proc.waitFor();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return added;
+    }
+
+    private static void startLogcatFeeder() {
+        Thread t = new Thread(() -> {
+            int round = 0;
+            while (true) {
+                try {
+                    int main = pollLogcat(new String[]{"logcat", "-d", "-v", "threadtime", "-t", "2000"}, false);
+                    if (round % 5 == 0) {
+                        pollLogcat(new String[]{"logcat", "-b", "crash", "-d", "-v", "threadtime", "-t", "200"}, true);
+                    }
+                    if (round % 10 == 0 || main > 0) {
+                        write(ts() + " [FEED] dump round=" + round + " new=" + main + " total=" + sFedTotal);
+                    }
+                } catch (Throwable ignored) {
+                }
+                round++;
+                try {
+                    Thread.sleep(3000);
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "bb-logcat-feeder");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 启动里程碑：写文件 + W 级 logcat（W 级在多数 OEM log 采集里不被丢弃）。 */
+    public static void mile(String msg) {
+        String line = ts() + " [MILE] " + msg;
+        Slog.w(TAG, line);
+        write(line);
+    }
+
+    /** Java 崩溃落盘。幂等：同一进程只记录首个崩溃。 */
+    public static void logCrash(Thread t, Throwable e) {
+        synchronized (sLock) {
+            if (sCrashLogged) {
+                return;
+            }
+            sCrashLogged = true;
+        }
+        StringWriter sw = new StringWriter();
+        PrintWriter pw = new PrintWriter(sw);
+        pw.println("FATAL thread=" + (t == null ? "?" : t.getName() + "#" + t.getId()));
+        e.printStackTrace(pw);
+        pw.flush();
+        String line = ts() + " [CRASH]\n" + sw;
+        Slog.e(TAG, line);
+        write(line);
+    }
+
+    /** 原生层等外部来源注记：直接落盘 + W 级 logcat。 */
+    public static void note(String msg) {
+        String line = ts() + " [NATIVE] " + msg;
+        Slog.w(TAG, line);
+        write(line);
+    }
+
+    // ------------------------------------------------------------------
+
+    private static void openTarget(Context context) {
+        String fileName = "blackbox_trace_" + Process.myPid() + "_"
+                + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".txt";
+
+        // 1) MediaStore Download/logs —— 与 startLogcat 同一通道，已验证用户可取到
+        if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                values.put(MediaStore.Downloads.MIME_TYPE, "text/plain");
+                values.put(MediaStore.Downloads.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS + "/logs");
+                Uri uri = context.getContentResolver()
+                        .insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri != null) {
+                    OutputStream os = context.getContentResolver().openOutputStream(uri);
+                    if (os != null) {
+                        sWriter = newWriter(os);
+                        sTargetDesc = "MediaStore " + uri;
+                        return;
+                    }
+                }
+            } catch (Throwable t) {
+                Slog.w(TAG, "MediaStore trace open failed: " + t);
+            }
+        }
+
+        // 2) 公共 Download/logs 直写（Q+ 可能被 scoped storage 拒绝，Q 以下主力通道）
+        try {
+            File dir = new File(Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS), "logs");
+            if (dir.exists() || dir.mkdirs()) {
+                File f = new File(dir, fileName);
+                sWriter = newWriter(new FileOutputStream(f, true));
+                sTargetDesc = "file " + f.getAbsolutePath();
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 3) 应用私有目录兜底
+        try {
+            File base = context != null ? context.getExternalFilesDir(null) : null;
+            if (base == null) {
+                base = new File(Environment.getExternalStorageDirectory(),
+                        "Android/data/top.niunaijun.blackbox/files");
+            }
+            File dir = new File(base, "logs");
+            if (dir.exists() || dir.mkdirs()) {
+                File f = new File(dir, fileName);
+                sWriter = newWriter(new FileOutputStream(f, true));
+                sTargetDesc = "file " + f.getAbsolutePath();
+            } else {
+                sTargetDesc = "(all targets failed)";
+            }
+        } catch (Throwable t) {
+            sTargetDesc = "(all targets failed: " + t + ")";
+        }
+    }
+
+    private static PrintWriter newWriter(OutputStream os) {
+        return new PrintWriter(new BufferedWriter(new OutputStreamWriter(os, java.nio.charset.StandardCharsets.UTF_8), 8192), false);
+    }
+
+    private static void installUncaughtWrapper() {
+        try {
+            final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+                try {
+                    logCrash(t, e);
+                } catch (Throwable ignored) {
+                }
+                if (prev != null) {
+                    prev.uncaughtException(t, e);
+                } else {
+                    System.err.println("FATAL EXCEPTION in thread " + t.getName());
+                    e.printStackTrace();
+                }
+            });
+        } catch (Throwable t) {
+            Slog.w(TAG, "uncaught wrapper install failed: " + t);
+        }
+    }
+
+    private static void installShutdownHook() {
+        try {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                StringBuilder sb = new StringBuilder();
+                sb.append(ts()).append(" [SHUTDOWN] hook ran, pid=").append(Process.myPid());
+                // System.exit() 的调用线程此刻阻塞在 Shutdown.exit，在线程快照里找它
+                try {
+                    Map<Thread, StackTraceElement[]> all = Thread.getAllStackTraces();
+                    boolean found = false;
+                    for (Map.Entry<Thread, StackTraceElement[]> en : all.entrySet()) {
+                        StackTraceElement[] st = en.getValue();
+                        if (st == null) {
+                            continue;
+                        }
+                        for (StackTraceElement el : st) {
+                            String s = el.toString();
+                            if (s.contains("Shutdown.exit") || s.contains("Runtime.exit")
+                                    || s.contains("System.exit") || s.contains("VMRuntime")) {
+                                found = true;
+                                sb.append("\n[EXIT-STACK] thread=").append(en.getKey().getName())
+                                        .append("#").append(en.getKey().getId());
+                                for (StackTraceElement e2 : st) {
+                                    sb.append("\n    at ").append(e2);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if (!found) {
+                        sb.append("\n[SHUTDOWN] no explicit exit frame found (normal exit or Runtime.halt)");
+                    }
+                } catch (Throwable ignored) {
+                }
+                write(sb.toString());
+            }, "bb-trace-shutdown"));
+        } catch (Throwable t) {
+            Slog.w(TAG, "shutdown hook install failed: " + t);
+        }
+    }
+
+    private static void write(String line) {
+        synchronized (sLock) {
+            if (sWriter != null) {
+                sWriter.println(line);
+                sWriter.flush();
+            }
+        }
+    }
+
+    private static String ts() {
+        return new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
+    }
+}
