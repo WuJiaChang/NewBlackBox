@@ -1,0 +1,9 @@
+--------- beginning of main
+12-17 15:03:02.478  9827  9827 I libc    : SetHeapTaggingLevel: tag level set to 0
+12-17 15:03:02.482  9827  9827 I Zygote  : Process 9827 created for top.niunaijun.blackbox:black
+12-17 15:03:02.483  9827  9827 I .blackbox:black: Late-enabling -Xcheck:jni
+12-17 15:03:02.483  9827  9827 I .blackbox:black: key_suspend: WaitForThreadCritical
+12-17 15:03:02.507  9827  9827 I .blackbox:black: key_suspend: WaitForThreadCritical
+12-17 15:03:02.507  9827  9827 I .blackbox:black: Using generational CollectorTypeCC GC.
+12-17 15:03:02.522  9827  9827 E libbinder.Binder: BBinder_init Processname  <pre-initialized>  
+12-17 15:03:02.522  9827  9827 E libbinder.Binder: BBinder_init hasGetProcessName  <pre-initialized>

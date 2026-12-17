@@ -1,0 +1,70 @@
+12-17 15:00:48.380 [BOOT] server-trace installed, target=MediaStore content://media/external/downloads/1000109071 pid=2147 uid=10494
+12-17 15:00:48.381 [VER] perm-loc-fix=20261217i (app-list-cold-start-fallback; no-runtime-query-permission)
+12-17 15:00:48.522 [NATIVE] [CAM] ICameraServiceProxy injected
+12-17 15:01:01.767 [NATIVE] [PERM] mgr* getSplitPermissions(true,)
+12-17 15:01:01.848 [NATIVE] [PERM] mgr* getSplitPermissions(false,)
+12-17 15:01:18.337 [NATIVE] [LOC] cfg-pattern user=0 pkg=com.mobile.zcfwnew p=2
+12-17 15:01:18.344 [NATIVE] [LOC] cfg-set user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:01:45.779 [NATIVE] [LOC] task-reg user=0 pkg=com.mobile.zcfwnew
+12-17 15:01:45.785 [NATIVE] [LOC] task-step iter=0 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:01:45.786 [NATIVE] [LOC] task-step iter=1 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:01:45.788 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:01:45.793 [NATIVE] [LOC] task-reg user=0 pkg=com.mobile.zcfwnew
+12-17 15:01:45.796 [NATIVE] [LOC] task-step iter=0 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:01:45.798 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:01:45.799 [NATIVE] [LOC] task-step iter=1 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:01:46.790 [NATIVE] [LOC] task-step iter=2 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:01:46.801 [NATIVE] [LOC] task-step iter=2 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:01:47.795 [NATIVE] [LOC] task-step iter=3 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:01:47.812 [NATIVE] [LOC] task-step iter=3 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:01:48.807 [NATIVE] [LOC] task-step iter=4 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:01:48.810 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:01:48.823 [NATIVE] [LOC] task-step iter=4 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:01:48.824 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:01:51.840 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:01:51.854 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:01:54.859 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:01:54.888 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:01:57.889 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:01:57.911 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:00.922 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:00.942 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:03.953 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:03.967 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:06.981 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:06.985 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:07.989 [NATIVE] [LOC] task-step iter=30 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:07.995 [NATIVE] [LOC] task-step iter=30 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:10.011 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:10.013 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:13.301 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:13.302 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:16.318 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:44.845 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:44.857 [NATIVE] [LOC] task-reg user=0 pkg=com.mobile.zcfwnew
+12-17 15:02:44.859 [NATIVE] [LOC] task-step iter=0 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:44.870 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:44.875 [NATIVE] [LOC] task-step iter=1 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:45.020 [NATIVE] [LOC] task-reg user=0 pkg=com.mobile.zcfwnew
+12-17 15:02:45.036 [NATIVE] [LOC] task-step iter=0 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:45.038 [NATIVE] [LOC] task-step iter=1 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:45.039 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:46.048 [NATIVE] [LOC] task-step iter=2 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:47.060 [NATIVE] [LOC] task-step iter=3 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:47.878 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:48.071 [NATIVE] [LOC] task-step iter=4 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:48.072 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:50.896 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:51.090 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:53.680 [NATIVE] [LOC] task-reg user=0 pkg=com.mobile.zcfwnew
+12-17 15:02:53.710 [NATIVE] [LOC] task-step iter=0 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:53.719 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:53.720 [NATIVE] [LOC] task-step iter=1 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:53.929 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:54.727 [NATIVE] [LOC] task-step iter=2 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:55.736 [NATIVE] [LOC] task-step iter=3 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:56.749 [NATIVE] [LOC] task-step iter=4 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:56.751 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:56.951 [NATIVE] [LOC] task-step iter=60 user=0 pkg=com.mobile.zcfwnew loc=36.648818273305835,116.99733288462363
+12-17 15:02:56.953 [NATIVE] [LOC] delivered fix to listener ok=true
+12-17 15:02:59.981 [NATIVE] [LOC] delivered fix to listener ok=true
