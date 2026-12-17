@@ -225,3 +225,55 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 5. `IActivityClientProxy` 增补 `finishSubActivity` 钩子，`[ACT] finish caller` 带来源方法名；
 6. `bbox-stk` 采样间隔 150ms → 60ms（覆盖约 19s），避免漏掉 <150ms 内同步完成的判定；
 7. SelfGuard `[SIGNAL]` 区分 fatal / swallowed；版本标记升到 `20261217k`。
+
+### 第八层日志判读结论（2026-12-17，trace 16200 / server 14945、18429）
+
+- 本次复测（build `20261217k`，guest pid 16200，宿主 `com.mobile.zcfwnew`）：
+  **没有崩溃**。trace 16200 全程无 `[CRASH]` / `[SHUTDOWN]` / `[SIGNAL]`，
+  17:25:42.529 正常 `[ACT] destroy HomeActivity` 收尾；上一轮（trace 21522）的 native 信号崩溃
+  未复现（SelfGuard 自杀拦截与 seccomp 过滤在本轮生效，不再误杀子进程/自身）。
+- 两次活体认证流程仍以 `quitCode=EnvUnsafeQuit` 退出：
+  - 第 1 次：17:25:07.382 启动 `CmftLiveLoadingActivity` → 10.690 `CmftLiveMainActivity` create
+    → 11.218 `[STK] CameraHelper#startPreview`（相机预览确实启动了）→
+    12.216 destroy MainActivity（`resultCode=0 extras= quitCode=EnvUnsafeQuit`）→ 12.391 destroy LoadingActivity；
+  - 第 2 次：17:25:26.788 LoadingActivity → 30.085 MainActivity → 33.382 `[CAM] probe ids=2` →
+    36.012 destroy MainActivity（`EnvUnsafeQuit`）→ 36.177 destroy LoadingActivity。
+- **`[HOOK] aclient ...` 只出现在 server（`:black`）trace 14945/18429 里，guest trace 16200 一行都没有**；
+  原因不是注入失败被看到，而是**日志被吞**：`HookManager.init()` 在宿主 `App.attachBaseContext`
+  里执行（`BlackBoxCore.doAttachBaseContext`），而 `CrashFileReporter.install()` 在
+  `BActivityThread.handleBindApplication()` 里才打开 trace 文件（trace 16200 第 1 行 17:24:31.220 才是 `[BOOT]`），
+  此前 `CrashFileReporter.write()` 遇到 `sWriter == null` 直接丢弃 → guest 侧 `injectHook()` 的
+  `[HOOK] aclient inject ...` / `[HOOK] fail ...` 全部丢失。server 进程里 `installServer()`
+  在 `doAttachBaseContext` 内先于 `HookManager.init()` 执行，所以 server trace 能看到 `[HOOK]` 行。
+- `[ACT] finish caller(finishActivity)` 在 guest trace 里仍只有 17:24:48.855/.858 两条，来自
+  BlackBox 自身的 `BActivityThread#lambda$finishActivity$1` → `ActivityManagerCompat.finishActivity`
+  → `IActivityManager.finishActivity`（`ActivityManagerCommonProxy` 钩子），
+  **不能证明 `IActivityClientProxy` 在位**；SDK 的 `finish()` 依然没被 `IActivityClientController`
+  代理捕获。可能原因收敛为：
+  1. `IActivityClientProxy` 在 guest 进程 `HookManager.init()` 时注入抛错（被 `injectAll` 的 Throwable
+     捕获，但 note 被吞），或 `injectHook()` 在 `getWho()` 阶段就返回/异常；
+  2. 代理曾装成功，但 `HookManager.init()` 在注册点之前被某个代理构造器异常中断，`mInjectors`
+     里根本没有 `IActivityClientProxy` → `AppInstrumentation.checkActivity()` 的 `checkEnv()` 静默 no-op；
+  3. 代理在位但 SDK 结束 Activity 未走 `ActivityClient.finishActivity`。
+
+本次修改（build `20261217l`）：
+1. `CrashFileReporter` 增加 install 之前的 trace 行缓冲（上限 500 行），`install()`/`installServer()`
+   打开文件后 `flushPre()` 回放 → guest 进程启动阶段的 `[HOOK]` 日志不再丢失；
+2. `IActivityClientProxy` 新增 `probe(where)`（输出 `ctl=<类> isProxy sameAsOurs known=... black/server`）
+   与 `ensureInstalled(where)`（不依赖 HookManager 注册表，controller 不是本代理就直接 `injectHook()`）；
+3. `BActivityThread.handleBindApplication()` 在 `CrashFileReporter.install()` 之后立即调用
+   `probe("bind-before")` → `ensureInstalled("bind")` → `probe("bind-after")`；
+   `AppInstrumentation.checkActivity()` 在 `checkEnv()` 后补 `ensureInstalled("create")` + `probe("create")`；
+4. `HookManager.init()` 把 `IActivityClientProxy` 的注册提前到 `IActivityManagerProxy` 之后，
+   避免后续代理构造器抛错导致它进不了注册表；`BlackBoxCore.doAttachBaseContext()` 给
+   `HookManager.get().init()` 包 try/catch 并写 `[HOOK] init EX ...`；
+5. 版本标记升到 `20261217l`。
+
+下次真机复测看 trace 头部（`[BOOT]` 之后紧跟的回放行）：
+- 有 `[HOOK] aclient inject ...` → 注入成功；看 `probe[bind-after]` 的 `isProxy`/`sameAsOurs`；
+- 有 `[HOOK] fail IActivityClientProxy ...` 或 `[HOOK] init EX ...` → 直接给出失败原因；
+- `probe[...] ctl=...$Stub$Proxy isProxy=false sameAsOurs=false` → 说明被 framework 换回真实控制器，
+  而 `ensureInstalled` 后的 `probe[bind-after]` 应变成 `isProxy=true sameAsOurs=true`；
+- 若 `probe` 显示 `isProxy=true sameAsOurs=true` 但 SDK finish 仍无 `[ACT] finish caller` →
+  说明该 SDK 不走 `ActivityClient.finishActivity`，下一轮改在 `AppInstrumentation.callActivityOnDestroy`
+  里抓 `finish()` 前后的 SDK 栈（或在 `onPause` 时采样 `getIntent()/isFinishing()` 变化）。

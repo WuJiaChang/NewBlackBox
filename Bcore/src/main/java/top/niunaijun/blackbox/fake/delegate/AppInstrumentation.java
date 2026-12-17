@@ -303,6 +303,10 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
             // 20261217k: isBadEnv() 现在会真正校验 ActivityClient 代理是否被 framework 覆盖，
             // 被覆盖则在此重装（每次 Activity 创建时检查，早于 onResume 的 SDK 风控）。
             HookManager.get().checkEnv(IActivityClientProxy.class);
+            // 20261217l: 兜底安装（防止 HookManager.init 没注册到该代理时 checkEnv 静默 no-op）
+            // 并落一条状态探针，确认 guest 进程里代理是否在位。
+            IActivityClientProxy.ensureInstalled("create");
+            IActivityClientProxy.probe("create");
         } catch (Throwable t) {
             top.niunaijun.blackbox.core.CrashFileReporter.note("[HOOK] checkEnv aclient EX " + t);
         }

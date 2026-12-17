@@ -43,6 +43,16 @@ public final class CrashFileReporter {
     private static boolean sInstalled;
     private static boolean sCrashLogged;
 
+    /**
+     * 20261217l: writer 打开之前的日志缓冲。
+     * guest 进程里 HookManager.init() 跑在宿主 App.attachBaseContext（早于
+     * BActivityThread.handleBindApplication 的 install()），此前所有 [HOOK] note()
+     * 都因为 sWriter==null 被静默丢弃 → trace 里看不到 guest 侧到底装没装代理。
+     * 现在先缓存，install() 打开文件后一次性回放。
+     */
+    private static final java.util.List<String> sPreLines = new java.util.ArrayList<>();
+    private static final int PRE_LINE_CAP = 500;
+
     private CrashFileReporter() {
     }
 
@@ -59,7 +69,8 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] CrashFileReporter installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261217k (activity-client-recheck; hook-diag; stk-60ms)");
+        write(ts() + " [VER] perm-loc-fix=20261217l (pre-install-trace-buffer; aclient-probe; hook-order)");
+        flushPre();
         // SelfGuard：拦截加固壳自杀（爱加密 drisk 等 kill(self) 行为）+ 检测线程识别
         try {
             java.io.File base = context != null ? context.getExternalFilesDir(null) : null;
@@ -91,7 +102,22 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] server-trace installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261217k (activity-client-recheck; hook-diag; stk-60ms)");
+        write(ts() + " [VER] perm-loc-fix=20261217l (pre-install-trace-buffer; aclient-probe; hook-order)");
+        flushPre();
+    }
+
+    /** 把 install() 之前缓存的日志回放到已打开的 trace。 */
+    private static void flushPre() {
+        synchronized (sLock) {
+            if (sWriter == null || sPreLines.isEmpty()) {
+                return;
+            }
+            for (String l : sPreLines) {
+                sWriter.println(l);
+            }
+            sPreLines.clear();
+            sWriter.flush();
+        }
     }
 
     /** 把客体 App 自己的日志（HTTP/网络/异常报错）喂进 trace，诊断 API 失败用。限流防爆文件。 */
@@ -395,6 +421,8 @@ public final class CrashFileReporter {
             if (sWriter != null) {
                 sWriter.println(line);
                 sWriter.flush();
+            } else if (sPreLines.size() < PRE_LINE_CAP) {
+                sPreLines.add(line);
             }
         }
     }

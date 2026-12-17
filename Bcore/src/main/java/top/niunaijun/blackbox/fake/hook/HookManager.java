@@ -110,6 +110,11 @@ public class HookManager {
             addInjector(new IDisplayManagerProxy());
             addInjector(new OsStub());
             addInjector(new IActivityManagerProxy());
+            // 20261217l: 提到最前面注册，避免后面某个代理构造器抛错时
+            // IActivityClientProxy 永远进不了 mInjectors（checkEnv 会变成静默 no-op）。
+            if (BuildCompat.isS()) {
+                addInjector(new IActivityClientProxy(null));
+            }
             addInjector(new IPackageManagerProxy());
             addInjector(new IPermissionManagerProxy());
             addInjector(new ITelephonyManagerProxy());
@@ -181,7 +186,6 @@ public class HookManager {
             addInjector(new ResourcesManagerProxy());
             
             if (BuildCompat.isS()) {
-                addInjector(new IActivityClientProxy(null));
                 addInjector(new IVpnManagerProxy());
             }
             

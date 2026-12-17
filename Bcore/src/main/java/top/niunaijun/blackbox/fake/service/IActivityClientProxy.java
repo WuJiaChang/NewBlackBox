@@ -22,9 +22,11 @@ import top.niunaijun.blackbox.utils.compat.TaskDescriptionCompat;
 public class IActivityClientProxy extends ClassInvocationStub {
     public static final String TAG = "IActivityClientProxy";
     private final Object who;
+    private static volatile IActivityClientProxy sLast;
 
     public IActivityClientProxy(Object who) {
         this.who = who;
+        sLast = this;
     }
 
     private static String clsName(Object o) {
@@ -194,6 +196,64 @@ public class IActivityClientProxy extends ClassInvocationStub {
             }
             top.niunaijun.blackbox.core.CrashFileReporter.note(sb.toString());
         } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 20261217l: 当前进程 ActivityClient 代理状态快照（写入 trace）。
+     * 用于确认 guest 进程里代理到底装没装、是否被 framework 换回真实控制器。
+     */
+    public static void probe(String where) {
+        try {
+            Object ctl = null;
+            String ctlErr = null;
+            try {
+                ctl = BRActivityClient.get().getActivityClientController();
+            } catch (Throwable t) {
+                ctlErr = String.valueOf(t);
+            }
+            String known = "?";
+            try {
+                Object instance = BRActivityClient.get().getInstance();
+                Object singleton = BRActivityClient.get(instance).INTERFACE_SINGLETON();
+                Object k = BRActivityClientActivityClientControllerSingleton.get(singleton)
+                        .mKnownInstance();
+                known = clsName(k);
+            } catch (Throwable t) {
+                known = "EX " + t;
+            }
+            IActivityClientProxy inst = sLast;
+            boolean same = inst != null && ctl != null && inst.getProxyInvocation() == ctl;
+            note("aclient probe[" + where + "] ctl=" + (ctlErr != null ? "ERR " + ctlErr : clsName(ctl))
+                    + " isProxy=" + (ctl instanceof Proxy)
+                    + " sameAsOurs=" + same
+                    + " known=" + known
+                    + " hasInst=" + (inst != null)
+                    + " black=" + top.niunaijun.blackbox.BlackBoxCore.get().isBlackProcess()
+                    + " server=" + top.niunaijun.blackbox.BlackBoxCore.get().isServerProcess());
+        } catch (Throwable t) {
+            note("aclient probe[" + where + "] EX " + t);
+        }
+    }
+
+    /**
+     * 20261217l: 惰性兜底安装 —— 不依赖 HookManager.init() 是否执行到注册点，
+     * 只要当前 controller 不是本类代理就直接装一次。
+     */
+    public static void ensureInstalled(String where) {
+        try {
+            Object cur = BRActivityClient.get().getActivityClientController();
+            IActivityClientProxy inst = sLast;
+            if (cur != null && inst != null && cur == inst.getProxyInvocation()) {
+                return;
+            }
+            if (inst == null) {
+                inst = new IActivityClientProxy(null);
+            }
+            inst.injectHook();
+            note("aclient ensure[" + where + "] done");
+        } catch (Throwable t) {
+            note("aclient ensure[" + where + "] EX " + t);
         }
     }
 
