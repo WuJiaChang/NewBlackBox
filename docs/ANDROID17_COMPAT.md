@@ -277,3 +277,58 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 - 若 `probe` 显示 `isProxy=true sameAsOurs=true` 但 SDK finish 仍无 `[ACT] finish caller` →
   说明该 SDK 不走 `ActivityClient.finishActivity`，下一轮改在 `AppInstrumentation.callActivityOnDestroy`
   里抓 `finish()` 前后的 SDK 栈（或在 `onPause` 时采样 `getIntent()/isFinishing()` 变化）。
+
+### 第九层日志判读结论（2026-12-17，trace 30649 / server 28796、946，build 20261217l）
+
+- 本次复测（build 20261217l，guest pid 30649 = 宿主 `top.niunaijun.blackbox:p0` 进程，宿主 App `com.mobile.zcfwnew`）：
+  **未崩溃**（无 `[CRASH]`/`[SIGNAL]`/`[SHUTDOWN]`，trace 结束于 17:53:47.485 的 FEED dump）。
+- **上一轮（20261217l）的 trace 缓冲与探针生效**：
+  - `[BOOT]` 之后紧跟回放了 install 之前缓冲的 `[NATIVE] [HOOK] aclient inject ...`、
+    `injectHook ok ... $Proxy24 isProxy=true`；
+  - `probe[bind-before]/[bind-after]`、以及每次 Activity 创建的 `probe[create]` 全部是
+    `ctl=$Proxy24 isProxy=true sameAsOurs=true known=$Proxy24 hasInst=true black=true server=false`
+    → **`IActivityClientProxy` 确实已装在位、且 framework 的 `getActivityClientController()` 返回的就是它**。
+- 但 **`[ACT] finish caller` 仍然只有 17:53:07.183/.187 两条**（BlackBox 自己
+  `BActivityThread#lambda$finishActivity$1` → `ActivityManagerCompat` → `IActivityManager` 钩子），
+  而且这次不止 jklive：**SplashActivity（17:52:44.547 destroy）、LoginActivity、HomeActivity、
+  CmftLiveMainActivity、CmftLiveLoadingActivity 全部是正常 `Activity.finish()` 路径结束，
+  没有一条命中 `IActivityClientProxy` 的钩子**。`IActivityManager` 的 `startActivity` 钩子
+  （`[ACT] start ...`）却每条都命中 → 代理机制本身没问题，问题只出在 `IActivityClientController` 这一条链路。
+  → 数据面（字段 = 我们的代理）已证实，**调用面（framework 真的调到 $Proxy24 吗）未被证实**：
+  怀疑 framework 的 `ActivityClient.getActivityClientController().finishActivity(...)`
+  被 ART AOT/JIT 去虚化成直调 `IActivityClientController$Stub$Proxy`，绕过了动态代理。
+- 本次活体流程时间线：
+  - 17:53:14.150 `CmftLiveLoadingActivity` create（token=XPQ-cmit-coop-7ae3c5d38b1847a5aec0cde110c52ca2）
+    → 18.131 start `CmftLiveMainActivity` → 18.352 create（此时 main thread 在 onCreate 里阻塞约 3s：
+    `[STK]` 依次为 onCreate → `CmftUtils#copyFileFromAssets` → `CmftPoseNative#nativePoseInitMap`）
+    → 21.401 700ms 延时探针才被主线程执行（`ctxCamPerm=GRANT`、`hostCamPerm check=0 pm=0 appOp=0`、`ids=2`）
+    → 21.410 `HCallbackStub` 收到 `PauseActivityItem{finished=true}` + `ActivityResultItem{request=10010,result=0,data=Intent}`（17:53:21.459 DestroyActivityItem）
+    → 21.438 `[STK]` 采到 `Sm2Util#sm3hash ← ... ← CmftLiveManage$1#onEvent:259 ← CmftLiveLoadingActivity#onActivityResult`
+    → 24.391 `[ACT] destroy CmftLiveMainActivity extras= quitCode=EnvUnsafeQuit`（主线程被 onActivityResult 里的
+    SM2/网络阻塞约 3s，destroy 事务 24.39 才处理）→ 24.583 destroy CmftLiveLoadingActivity；
+    **本次 `CmftLiveMainActivity` 没有采到 `CameraHelper#startPreview`**（上一轮 16200 有），
+    即 onCreate 同步阶段（block 3s）结束后立即 setResult+finish，相机预览根本没起来。
+- 结论：SDK 在 `CmftLiveMainActivity.onCreate` 末尾（`nativePoseInitMap` 返回后极短时间内）
+  同步 `setResult(0, Intent{quitCode=EnvUnsafeQuit}) + finish()`；60ms 的 `[STK]` 采样、
+  以及 binder 边界钩子都没抓住那一瞬。
+
+本次修改（build `20261217m`，纯诊断、不改变行为）：
+1. `IActivityClientProxy` 覆写 `invoke()` 加调用计数 `sInvokeCount`（`invokeCount()`），
+   首次 30 次调用逐条写 `[HOOK] aclient invoke#N <method> argc=.. thr=..`，第 31–300 次里
+   名字含 finish 的写 `aclient invoke FINISH ...`；`probe()` 行增加 `invoked=N`；
+   `[ACT] destroy` 行增加 `finishing=.. aclientInvoked=..`，destroy 时再 `probe("destroy")`；
+2. `AppInstrumentation` 新增 `callActivityOnResume/OnPause/OnStop` 覆写，各写一条
+   `[ACT] resume|pause|stop <Activity> finishing=.. aclientInvoked=..` 到 trace；
+3. `AppInstrumentation` 新增主线程高频栈采样 `bbox-ft`（2ms/次、覆盖 ~14s、上限 120 条）：
+   从旁路线程 `Looper.getMainLooper().getThread().getStackTrace()`，只保留含
+   `com.cmft./com.mobile./com.iwhalecloud.` 帧或 `android.app.Activity#finish*/setResult` 帧的栈，
+   签名变化即写 `[FT] +Nms <frames> | top=<top frame>`，专门抓 `setResult+finish` 那一瞬的 SDK 调用链；
+4. 版本标记升到 `20261217m`。
+
+下次复测看 trace：
+- `probe[create]/[destroy]` 的 `invoked=` 和 `[HOOK] aclient invoke#1...`：
+  - 若整场 `invoked=0` → framework 调用面完全绕过代理（AOT 去虚化实锤），后续改用
+    非代理路径（`[FT]` 采样定位 SDK 判定点，或 native ArtMethod 替换）；
+  - 若 `invoked>0` 但方法名里没有 `finishActivity` → 看实际调用名，补对应 `@ProxyMethod`；
+- `[FT]` 行：应能看到 `CmftLiveMainActivity#cmlive... <- CmftLiveMainActivity#onCreate` 这类
+  调用链（以及 `ACT#finish/setResult` 帧），直接给出 `EnvUnsafeQuit` 的判定方法。

@@ -131,6 +131,34 @@ public class IActivityClientProxy extends ClassInvocationStub {
         return super.getProxyInvocation();
     }
 
+    // 20261217m: 代理调用计数 + 入口探针。
+    // probe 只证明 getActivityClientController() 返回了本代理（数据面），不能证明 framework
+    // 真会调到它（framework 可能 AOT/内联直接调 Stub$Proxy）。这里统计 invoke 实际命中：
+    // 若整场 session invoked=0，说明调用面根本没走代理；若 >=1 但 finish 没日志，再看方法名。
+    private static final java.util.concurrent.atomic.AtomicInteger sInvokeCount =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    public static int invokeCount() {
+        return sInvokeCount.get();
+    }
+
+    @Override
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        try {
+            String n = method != null ? method.getName() : "?";
+            int c = sInvokeCount.incrementAndGet();
+            if (c <= 30) {
+                note("aclient invoke#" + c + " " + n + " argc=" + (args == null ? 0 : args.length)
+                        + " thr=" + Thread.currentThread().getName());
+            } else if (n.toLowerCase().contains("finish") && c <= 300) {
+                note("aclient invoke FINISH " + n + " argc=" + (args == null ? 0 : args.length)
+                        + " #" + c);
+            }
+        } catch (Throwable ignored) {
+        }
+        return super.invoke(proxy, method, args);
+    }
+
     @Override
     public void onlyProxy(boolean o) {
         super.onlyProxy(o);
@@ -229,6 +257,7 @@ public class IActivityClientProxy extends ClassInvocationStub {
                     + " sameAsOurs=" + same
                     + " known=" + known
                     + " hasInst=" + (inst != null)
+                    + " invoked=" + sInvokeCount.get()
                     + " black=" + top.niunaijun.blackbox.BlackBoxCore.get().isBlackProcess()
                     + " server=" + top.niunaijun.blackbox.BlackBoxCore.get().isServerProcess());
         } catch (Throwable t) {

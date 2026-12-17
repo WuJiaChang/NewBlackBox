@@ -225,6 +225,7 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
             if (activity.getClass().getName().startsWith("com.cmft.jklive")) {
                 envSnapshot(activity);
                 startJkliveStackSampler();
+                startJkliveFastSampler();
                 new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
                     try {
                         int st = androidx.core.content.ContextCompat.checkSelfPermission(
@@ -377,10 +378,52 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
             }
             top.niunaijun.blackbox.core.CrashFileReporter.note(
                     "[ACT] destroy " + activity.getClass().getName()
-                            + " resultCode=" + rc + " data=" + rd + " extras=" + exs);
+                            + " resultCode=" + rc + " data=" + rd + " extras=" + exs
+                            + " finishing=" + activity.isFinishing()
+                            + " aclientInvoked=" + IActivityClientProxy.invokeCount());
+        } catch (Throwable ignored) {
+        }
+        try {
+            IActivityClientProxy.probe("destroy");
         } catch (Throwable ignored) {
         }
         super.callActivityOnDestroy(activity);
+    }
+
+    // 20261217m: 生命周期细粒度记录 —— 谁在什么时候 finish / 代理调用计数变化。
+    @Override
+    public void callActivityOnResume(Activity activity) {
+        try {
+            top.niunaijun.blackbox.core.CrashFileReporter.note("[ACT] resume "
+                    + activity.getClass().getName()
+                    + " aclientInvoked=" + IActivityClientProxy.invokeCount());
+        } catch (Throwable ignored) {
+        }
+        super.callActivityOnResume(activity);
+    }
+
+    @Override
+    public void callActivityOnPause(Activity activity) {
+        try {
+            top.niunaijun.blackbox.core.CrashFileReporter.note("[ACT] pause "
+                    + activity.getClass().getName()
+                    + " finishing=" + activity.isFinishing()
+                    + " aclientInvoked=" + IActivityClientProxy.invokeCount());
+        } catch (Throwable ignored) {
+        }
+        super.callActivityOnPause(activity);
+    }
+
+    @Override
+    public void callActivityOnStop(Activity activity) {
+        try {
+            top.niunaijun.blackbox.core.CrashFileReporter.note("[ACT] stop "
+                    + activity.getClass().getName()
+                    + " finishing=" + activity.isFinishing()
+                    + " aclientInvoked=" + IActivityClientProxy.invokeCount());
+        } catch (Throwable ignored) {
+        }
+        super.callActivityOnStop(activity);
     }
 
     private static volatile boolean sStackSamplerStarted = false;
@@ -433,6 +476,81 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
             } catch (Throwable ignored) {
             }
         }, "bbox-stk");
+        t.setDaemon(true);
+        try {
+            t.start();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static volatile boolean sFastSamplerStarted = false;
+
+    /**
+     * 20261217m: 主线程高频栈采样（约 2ms 一次，覆盖 jklive 存活期 ~14s）。
+     * 背景：jklive 在 onCreate 末尾极短时间内同步执行 setResult(EnvUnsafeQuit)+finish，
+     * 60ms 的 [STK] 采样和所有 binder 边界钩子都抓不到那一瞬。这里从旁路线程直接抓主线程
+     * Java 栈，只保留含 SDK 帧（com.cmft./com.mobile./com.iwhalecloud.）或 Activity.finish/
+     * setResult 帧的采样，签名变化时落盘 [FT]。
+     */
+    private static void startJkliveFastSampler() {
+        if (sFastSamplerStarted) {
+            return;
+        }
+        sFastSamplerStarted = true;
+        final long start = android.os.SystemClock.elapsedRealtime();
+        Thread t = new Thread(() -> {
+            String last = "";
+            int notes = 0;
+            try {
+                Thread main = android.os.Looper.getMainLooper().getThread();
+                while (notes < 120) {
+                    Thread.sleep(2);
+                    if (android.os.SystemClock.elapsedRealtime() - start > 14000) {
+                        break;
+                    }
+                    StackTraceElement[] st;
+                    try {
+                        st = main.getStackTrace();
+                    } catch (Throwable e) {
+                        continue;
+                    }
+                    if (st == null || st.length == 0) {
+                        continue;
+                    }
+                    boolean hit = false;
+                    StringBuilder sig = new StringBuilder();
+                    for (StackTraceElement e : st) {
+                        String cn = e.getClassName();
+                        boolean sdk = cn.startsWith("com.cmft.") || cn.startsWith("com.mobile.")
+                                || cn.startsWith("com.iwhalecloud.");
+                        boolean act = cn.equals("android.app.Activity")
+                                && (e.getMethodName().startsWith("finish")
+                                || e.getMethodName().equals("setResult"));
+                        if (!sdk && !act) {
+                            continue;
+                        }
+                        hit = true;
+                        if (sig.length() < 520) {
+                            sig.append(sdk ? cn : "ACT").append('#').append(e.getMethodName())
+                                    .append(':').append(e.getLineNumber()).append(" <- ");
+                        }
+                    }
+                    if (!hit || sig.length() == 0) {
+                        continue;
+                    }
+                    String cur = sig.toString();
+                    if (!cur.equals(last)) {
+                        last = cur;
+                        long dt = android.os.SystemClock.elapsedRealtime() - start;
+                        top.niunaijun.blackbox.core.CrashFileReporter.note("[FT] +" + dt
+                                + "ms " + cur + " | top=" + st[0].getClassName() + "#"
+                                + st[0].getMethodName() + ":" + st[0].getLineNumber());
+                        notes++;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }, "bbox-ft");
         t.setDaemon(true);
         try {
             t.start();
