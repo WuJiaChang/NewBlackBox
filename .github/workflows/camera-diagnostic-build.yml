@@ -1,6 +1,8 @@
 name: Camera diagnostic APK
 
 on:
+  push:
+    branches: [fix/camera2-diagnostics]
   pull_request:
     branches: [main]
   workflow_dispatch:
