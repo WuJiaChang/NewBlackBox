@@ -6,6 +6,7 @@ import android.os.IBinder;
 import java.lang.reflect.Method;
 
 import black.android.app.BRActivityClient;
+import black.android.app.BRActivityClientActivityClientControllerSingleton;
 import black.android.util.BRSingleton;
 import top.niunaijun.blackbox.fake.frameworks.BActivityManager;
 import top.niunaijun.blackbox.fake.hook.ClassInvocationStub;
@@ -38,7 +39,15 @@ public class IActivityClientProxy extends ClassInvocationStub {
     protected void inject(Object baseInvocation, Object proxyInvocation) {
         Object instance = BRActivityClient.get().getInstance();
         Object singleton = BRActivityClient.get(instance).INTERFACE_SINGLETON();
+        // Android 14+：ActivityClient.getActivityClientController() 优先读 mKnownInstance
+        // （system server 经 setActivityClientController 预先写入），只写 Singleton.mInstance
+        // 会被忽略 → 代理不生效。两个字段都写，双保险。
         BRSingleton.get(singleton)._set_mInstance(proxyInvocation);
+        try {
+            BRActivityClientActivityClientControllerSingleton.get(singleton)
+                    ._set_mKnownInstance(proxyInvocation);
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -63,6 +72,16 @@ public class IActivityClientProxy extends ClassInvocationStub {
             IBinder token = (IBinder) args[0];
             noteFinishCaller();
             BActivityManager.get().onFinishActivity(token);
+            return method.invoke(who, args);
+        }
+    }
+
+    /** Activity.finishAffinity() 走 finishActivityAffinity，同样记录调用栈 */
+    @ProxyMethod("finishActivityAffinity")
+    public static class FinishActivityAffinity extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            noteFinishCaller();
             return method.invoke(who, args);
         }
     }

@@ -259,6 +259,13 @@ public class HCallbackProxy implements IInjectHook, Handler.Callback {
                 LaunchActivityItemContext launchActivityItemContext = BRLaunchActivityItem.get(r);
                 launchActivityItemContext._set_mIntent(stubRecord.mTarget);
                 launchActivityItemContext._set_mInfo(activityInfo);
+                // 20261217: Android 13+ 也要挂 ActivityClient 代理。
+                // API 37 上 Activity.finish() -> ActivityClient.finishActivity ->
+                // IActivityClientController.finishActivity；此前 checkActivityClient() 只在
+                // isS 分支里（被 isTiramisu 抢先后成死代码），导致 EnvUnsafeQuit 的
+                // finish 调用栈一条都没抓到（finish caller 日志只来自 BlackBox 自己的
+                // BActivityThread.finishActivity）。
+                checkActivityClient();
             } else if (BuildCompat.isS()) {
                 Object record = BRActivityThread.get(BlackBoxCore.mainThread()).getLaunchingActivity(token);
                 ActivityThreadActivityClientRecordContext clientRecordContext = BRActivityThreadActivityClientRecord.get(record);

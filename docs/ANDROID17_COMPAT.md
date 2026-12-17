@@ -162,3 +162,30 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
    Java 调用栈 `[ACT] finish caller: ...`（含 `com.cmft.jklive` 帧）；
 2. `AppInstrumentation` 启动 `bbox-stk` 采样线程：每 150ms 抓取各线程栈，只保留
    `com.cmft.` / `com.mobile.` / `com.iwhalecloud.` 帧，帧集合变化时落盘 `[STK] +Nms ...`，最多 20 秒。
+
+### 第六层日志判读结论（2026-12-17，trace 31053）
+
+- 相机链路已通：`[CAM] probe jklive ctxCamPerm=GRANT`、`ids=2`，`[STK]` 采到
+  `com.cmft.jklive.view.CameraRenderer#onDrawFrame:7`，UI 已显示「请将面部对齐到人脸框」，
+  说明预览帧已渲染；首次退出发生在 resumed 后约 0.45s（第二次重试约 0.3s）。
+- 退出方式：SDK `setResult(0, Intent{quitCode=EnvUnsafeQuit})` + `finish()`，
+  `HCallbackStub` 事务为 `PauseActivityItem{finished=true}` + `ActivityResultItem`。
+- **finish 调用栈没抓到**：`[ACT] finish caller` 只有 16:19:00 两条，来自 BlackBox 自己的
+  `BActivityThread#lambda$finishActivity$1`（经 `ActivityManagerCompat`/`IActivityManager` 钩子），
+  没有任何 `com.cmft.*` 帧。原因：Android 14+ 的 `Activity.finish()` 走
+  `ActivityClient.getInstance().finishActivity()` → `IActivityClientController.finishActivity`
+  （缓存字段 `ActivityClient$ActivityClientControllerSingleton.mKnownInstance`），
+  而 `HCallbackProxy.checkActivityClient()` 只写在 `else if (BuildCompat.isS())` 分支，
+  API 37 上 `isTiramisu()` 先命中，该分支成死代码；`IActivityClientProxy.inject()` 也只写
+  `Singleton.mInstance`，对 `mKnownInstance` 无效 → 代理从未生效。
+- `[ENV]` 快照暴露的环境面（后续需处理）：`/proc/self/maps` 含 18 行 `blackbox`
+  （首行 `dalvik-classes.dex extracted ... top.niunaijun.blackbox .../base.apk`）；
+  `/data/data/top.niunaijun.blackbox`、`/data/user/0/top.niunaijun.blackbox` exists=true；
+  guest 的 `dataDir/filesDir/cacheDir` 路径含
+  `/data/user/0/top.niunaijun.blackbox/blackbox/data/user/0/com.mobile.zcfwnew`；
+  退出前 SDK 侧读到 `libc: Access denied finding property "ro.debuggable"/"ro.secure"`；
+  `VirtualSpoof enabled=0`（属性不伪装）。
+- 本次修复：`HCallbackProxy.handleLaunchActivity()` 的 Tiramisu+ 分支补调
+  `checkActivityClient()`；`IActivityClientProxy.inject()` 同时写 `mInstance` 与
+  `mKnownInstance`；新增 `finishActivityAffinity` 钩子；版本标记升到 `20261217j`。
+  下次真机复测应能在 trace 里看到含 `com.cmft.jklive` 帧的 `[ACT] finish caller`。

@@ -59,7 +59,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] CrashFileReporter installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261217i (app-list-cold-start-fallback; no-runtime-query-permission)");
+        write(ts() + " [VER] perm-loc-fix=20261217j (activity-client-hook; finish-caller on Android 14+)");
         // SelfGuard：拦截加固壳自杀（爱加密 drisk 等 kill(self) 行为）+ 检测线程识别
         try {
             java.io.File base = context != null ? context.getExternalFilesDir(null) : null;
@@ -91,7 +91,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] server-trace installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261217i (app-list-cold-start-fallback; no-runtime-query-permission)");
+        write(ts() + " [VER] perm-loc-fix=20261217j (activity-client-hook; finish-caller on Android 14+)");
     }
 
     /** 把客体 App 自己的日志（HTTP/网络/异常报错）喂进 trace，诊断 API 失败用。限流防爆文件。 */
