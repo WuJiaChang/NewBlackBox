@@ -39,6 +39,11 @@ jobs:
         run: |
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.13846066"
 
+      - name: Use runner-provided JDK
+        run: |
+          # Remove workstation-specific Java paths; setup-java exports JAVA_HOME.
+          sed -i '/^org.gradle.java.home=/d; /^org.gradle.java.installations.paths=/d' gradle.properties
+
       - name: Build debug APK
         run: |
           chmod +x ./gradlew
