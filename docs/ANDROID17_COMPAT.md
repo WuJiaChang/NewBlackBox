@@ -150,3 +150,15 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 4. 日志三路：logcat、Android/data/.../files/logs/native_log.txt、JNI 回调进黑匣子 trace。
 
 已知业界对抗：hook pthread_create 按模块+偏移选择性放行检测线程（电子税务局 App 逆向笔记）。
+
+## 第五层：seccomp v7 后 EnvUnsafeQuit 诊断（2026-12-17）
+
+真机复测确认 seccomp v7 已生效（`which su` 不再收到 SIGSYS），相机权限与 CameraService 均正常
+（`ctxCamPerm=GRANT`、`hostCamPerm check=0 pm=0 appOp=0`、`ids=2`），但 `CmftLiveMainActivity`
+在 resumed 后 0.5–3.4s 内仍以 `quitCode=EnvUnsafeQuit` 结束，未打开相机。
+
+新增最小诊断（定位 SDK 环境风控判定点）：
+1. `IActivityClientProxy` / `ActivityManagerCommonProxy` 的 `finishActivity` 钩子记录应用侧
+   Java 调用栈 `[ACT] finish caller: ...`（含 `com.cmft.jklive` 帧）；
+2. `AppInstrumentation` 启动 `bbox-stk` 采样线程：每 150ms 抓取各线程栈，只保留
+   `com.cmft.` / `com.mobile.` / `com.iwhalecloud.` 帧，帧集合变化时落盘 `[STK] +Nms ...`，最多 20 秒。

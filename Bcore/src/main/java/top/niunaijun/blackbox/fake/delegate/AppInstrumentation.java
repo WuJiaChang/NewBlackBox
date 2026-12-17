@@ -224,6 +224,7 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
         try {
             if (activity.getClass().getName().startsWith("com.cmft.jklive")) {
                 envSnapshot(activity);
+                startJkliveStackSampler();
                 new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
                     try {
                         int st = androidx.core.content.ContextCompat.checkSelfPermission(
@@ -370,6 +371,61 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
         } catch (Throwable ignored) {
         }
         super.callActivityOnDestroy(activity);
+    }
+
+    private static volatile boolean sStackSamplerStarted = false;
+
+    /** 20261217: jklive 环境风控栈采样 —— 每 150ms 抓各线程 Java 栈，只保留
+     *  com.cmft./com.mobile./com.iwhalecloud. 帧，帧集合变化时落盘，最多 20 秒。
+     *  用于定位 EnvUnsafeQuit 判定发生在 SDK 的哪个类/方法。 */
+    private static void startJkliveStackSampler() {
+        if (sStackSamplerStarted) {
+            return;
+        }
+        sStackSamplerStarted = true;
+        final long start = android.os.SystemClock.elapsedRealtime();
+        Thread t = new Thread(() -> {
+            String last = "";
+            try {
+                for (int i = 0; i < 140; i++) {
+                    Thread.sleep(150);
+                    StringBuilder sig = new StringBuilder();
+                    java.util.Map<Thread, StackTraceElement[]> all = Thread.getAllStackTraces();
+                    for (java.util.Map.Entry<Thread, StackTraceElement[]> en : all.entrySet()) {
+                        String threadName = en.getKey().getName();
+                        if (threadName != null && threadName.startsWith("Binder:")) {
+                            continue;
+                        }
+                        for (StackTraceElement e : en.getValue()) {
+                            String cn = e.getClassName();
+                            if (cn.startsWith("com.cmft.") || cn.startsWith("com.mobile.")
+                                    || cn.startsWith("com.iwhalecloud.")) {
+                                if (sig.length() > 0) {
+                                    sig.append(" <- ");
+                                }
+                                sig.append(cn).append('#').append(e.getMethodName())
+                                        .append(':').append(e.getLineNumber());
+                                if (sig.length() > 480) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    String cur = sig.toString();
+                    if (cur.length() > 0 && !cur.equals(last)) {
+                        last = cur;
+                        long dt = android.os.SystemClock.elapsedRealtime() - start;
+                        top.niunaijun.blackbox.core.CrashFileReporter.note("[STK] +" + dt + "ms " + cur);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }, "bbox-stk");
+        t.setDaemon(true);
+        try {
+            t.start();
+        } catch (Throwable ignored) {
+        }
     }
 
     private static boolean sEnvSnapDone = false;

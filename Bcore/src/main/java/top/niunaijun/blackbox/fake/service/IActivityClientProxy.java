@@ -61,8 +61,37 @@ public class IActivityClientProxy extends ClassInvocationStub {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
             IBinder token = (IBinder) args[0];
+            noteFinishCaller();
             BActivityManager.get().onFinishActivity(token);
             return method.invoke(who, args);
+        }
+    }
+
+    /** 20261217: 记录应用侧调用 finish() 的 Java 调用栈，用于定位 jklive EnvUnsafeQuit 判定位置。 */
+    public static void noteFinishCaller() {
+        try {
+            StackTraceElement[] st = Thread.currentThread().getStackTrace();
+            StringBuilder sb = new StringBuilder("[ACT] finish caller:");
+            int kept = 0;
+            for (StackTraceElement e : st) {
+                String cn = e.getClassName();
+                if (cn.startsWith("java.lang.Thread")
+                        || cn.startsWith("top.niunaijun.blackbox.fake.hook.")
+                        || cn.startsWith("top.niunaijun.blackbox.fake.service.")
+                        || cn.startsWith("java.lang.reflect.")
+                        || cn.startsWith("$Proxy")) {
+                    continue;
+                }
+                if (kept >= 20) {
+                    sb.append(" ...");
+                    break;
+                }
+                sb.append(' ').append(e.getClassName()).append('#').append(e.getMethodName())
+                        .append(':').append(e.getLineNumber());
+                kept++;
+            }
+            top.niunaijun.blackbox.core.CrashFileReporter.note(sb.toString());
+        } catch (Throwable ignored) {
         }
     }
 
