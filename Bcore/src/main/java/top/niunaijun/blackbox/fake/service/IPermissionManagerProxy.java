@@ -120,6 +120,7 @@ public class IPermissionManagerProxy extends BinderInvocationStub {
                 || permission.equals("android.permission.ACCESS_LOCATION_EXTRA_COMMANDS")
                 || permission.equals(android.Manifest.permission.RECORD_AUDIO)
                 || permission.equals(android.Manifest.permission.CAMERA)
+                || permission.equals("android.permission.CAMERA_OPEN_CLOSE_LISTENER")
                 || permission.equals(android.Manifest.permission.READ_EXTERNAL_STORAGE)
                 || permission.equals(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
                 || permission.equals(android.Manifest.permission.READ_MEDIA_IMAGES)

@@ -230,6 +230,23 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
                                 activity, android.Manifest.permission.CAMERA);
                         top.niunaijun.blackbox.core.CrashFileReporter.note(
                                 "[CAM] probe jklive ctxCamPerm=" + (st == 0 ? "GRANT" : "DENY(" + st + ")"));
+                        try {
+                            android.content.Context hostCtx =
+                                    top.niunaijun.blackbox.BlackBoxCore.get().getContext();
+                            int hostCam = hostCtx.checkSelfPermission(android.Manifest.permission.CAMERA);
+                            int hostCamPm = hostCtx.getPackageManager().checkPermission(
+                                    android.Manifest.permission.CAMERA, hostCtx.getPackageName());
+                            android.app.AppOpsManager ops = (android.app.AppOpsManager)
+                                    hostCtx.getSystemService(android.content.Context.APP_OPS_SERVICE);
+                            int hostOp = ops != null ? ops.unsafeCheckOpNoThrow(
+                                    "android:camera", android.os.Process.myUid(), hostCtx.getPackageName())
+                                    : -999;
+                            top.niunaijun.blackbox.core.CrashFileReporter.note(
+                                    "[CAM] hostCamPerm check=" + hostCam + " pm=" + hostCamPm
+                                            + " appOp=" + hostOp + " hostPkg=" + hostCtx.getPackageName());
+                        } catch (Throwable t) {
+                            top.niunaijun.blackbox.core.CrashFileReporter.note("[CAM] host-perm-EX " + t);
+                        }
                     } catch (Throwable t) {
                         top.niunaijun.blackbox.core.CrashFileReporter.note("[CAM] probe-perm-EX " + t);
                     }
