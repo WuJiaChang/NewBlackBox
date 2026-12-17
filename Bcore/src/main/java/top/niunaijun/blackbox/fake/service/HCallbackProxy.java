@@ -30,6 +30,7 @@ import black.android.app.servertransaction.LaunchActivityItemContext;
 import black.android.os.BRHandler;
 import top.niunaijun.blackbox.BlackBoxCore;
 import top.niunaijun.blackbox.app.BActivityThread;
+import top.niunaijun.blackbox.fake.hook.HookManager;
 import top.niunaijun.blackbox.fake.hook.IInjectHook;
 import top.niunaijun.blackbox.proxy.ProxyManifest;
 import top.niunaijun.blackbox.proxy.record.ProxyActivityRecord;
@@ -306,18 +307,12 @@ public class HCallbackProxy implements IInjectHook, Handler.Callback {
     }
 
     private void checkActivityClient() {
+        // 20261217k: 统一交给 HookManager.checkEnv -> IActivityClientProxy.isBadEnv()
+        // 实际校验代理是否在位并重装，结果写入 trace（[HOOK] aclient ...）。
         try {
-            Object activityClientController = BRActivityClient.get().getActivityClientController();
-            if (!(activityClientController instanceof Proxy)) {
-                IActivityClientProxy iActivityClientProxy = new IActivityClientProxy(activityClientController);
-                iActivityClientProxy.onlyProxy(true);
-                iActivityClientProxy.injectHook();
-                Object instance = BRActivityClient.get().getInstance();
-                Object o = BRActivityClient.get(instance).INTERFACE_SINGLETON();
-                BRActivityClientActivityClientControllerSingleton.get(o)._set_mKnownInstance(iActivityClientProxy.getProxyInvocation());
-            }
+            HookManager.get().checkEnv(IActivityClientProxy.class);
         } catch (Throwable t) {
-            t.printStackTrace();
+            top.niunaijun.blackbox.core.CrashFileReporter.note("[HOOK] checkActivityClient EX " + t);
         }
     }
 }

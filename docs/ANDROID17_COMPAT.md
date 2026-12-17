@@ -189,3 +189,39 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
   `checkActivityClient()`；`IActivityClientProxy.inject()` 同时写 `mInstance` 与
   `mKnownInstance`；新增 `finishActivityAffinity` 钩子；版本标记升到 `20261217j`。
   下次真机复测应能在 trace 里看到含 `com.cmft.jklive` 帧的 `[ACT] finish caller`。
+
+### 第七层日志判读结论（2026-12-17，trace 21522）
+
+- 本次复测（build `20261217j`）：`CmftLiveLoadingActivity` → `CmftLiveMainActivity`，
+  17:09:23.969 resumed → 17:09:24.102 相机探测（`ctxCamPerm=GRANT`、`ids=2`）→
+  17:09:24.754 destroy，`extras= quitCode=EnvUnsafeQuit`，存活约 0.78s。
+- **`[ACT] finish caller` 仍然只有两条**（17:09:04.564/.567，来自 BlackBox 自己的
+  `BActivityThread#lambda$finishActivity$1`），SDK 的 `finish()` 依然没有经过钩子。
+  说明上一层的修复并未让 `IActivityClientProxy` 真正在位，两条可能路径：
+  1. `IActivityClientProxy.isBadEnv()` 写死返回 `false`，`AppInstrumentation.checkActivity()`
+     里的 `HookManager.checkEnv()` 永远不重装；而 `HCallbackProxy` 里的 `checkActivityClient()`
+     位于 `stubRecord.mActivityInfo != null` 分支内，guest 进程启动真实 Activity 时
+     intent 已是真实 intent、`activityInfo == null`，该分支根本不执行；
+  2. system server 在 bind 之后调用 `ActivityClient.setActivityClientController()`，
+     把 `mKnownInstance` 覆盖回真实控制器，启动期注入的代理被静默顶掉。
+- **新增的进程闪退（重要）**：`EnvUnsafeQuit` 退出后约 8.5s（约 17:09:33.26）发生 native 崩溃，
+  logcat 只留下 `libc: failed to connect to tombstoned: Permission denied`、
+  `missing crash_dump_fallback() in selinux policy?`、
+  `libunwindstack: Unwinding thread 21560: Timeout waiting for ucontext`，
+  随后 guest trace 在 17:09:37.383 戛然而止（无 `[CRASH]`/`[SHUTDOWN]`，符合 native 信号死亡）。
+  SelfGuard 的 `sg_signal_handler` 把致命信号写进 `native_log.txt`（`[SIGNAL] sig=...`，
+  信号处理器内不能走 JNI，所以 trace 里看不到）——下次复测需同时取
+  `Android/data/top.niunaijun.blackbox/files/logs/native_log.txt`。
+
+本次修改（build `20261217k`）：
+1. `IActivityClientProxy.isBadEnv()` 改为真实校验：`getActivityClientController()` 不是
+   `Proxy` 或不是当前代理实例即返回 `true` → `AppInstrumentation.checkActivity()` 每次
+   Activity 创建（早于 onResume）都会触发 `checkEnv` 重装；
+2. `IActivityClientProxy.injectHook()` 增加「已是在位代理则跳过」防重复包裹，并写
+   `[HOOK] aclient inject mInstance=... mKnown=... active=<cls> activeIsProxy=...` 到 trace；
+3. `HCallbackProxy.checkActivityClient()` 收敛为 `HookManager.get().checkEnv(IActivityClientProxy.class)`；
+4. `HookManager.injectAll()` 捕获 `Throwable`（此前 `Error` 会逃出循环、中断后续 hook 安装）
+   并把失败写入 `[HOOK] fail <Proxy> <err>`；
+5. `IActivityClientProxy` 增补 `finishSubActivity` 钩子，`[ACT] finish caller` 带来源方法名；
+6. `bbox-stk` 采样间隔 150ms → 60ms（覆盖约 19s），避免漏掉 <150ms 内同步完成的判定；
+7. SelfGuard `[SIGNAL]` 区分 fatal / swallowed；版本标记升到 `20261217k`。

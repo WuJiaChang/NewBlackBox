@@ -299,7 +299,13 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
         }
         HackAppUtils.enableQQLogOutput(activity.getPackageName(), activity.getClassLoader());
         checkHCallback();
-        HookManager.get().checkEnv(IActivityClientProxy.class);
+        try {
+            // 20261217k: isBadEnv() 现在会真正校验 ActivityClient 代理是否被 framework 覆盖，
+            // 被覆盖则在此重装（每次 Activity 创建时检查，早于 onResume 的 SDK 风控）。
+            HookManager.get().checkEnv(IActivityClientProxy.class);
+        } catch (Throwable t) {
+            top.niunaijun.blackbox.core.CrashFileReporter.note("[HOOK] checkEnv aclient EX " + t);
+        }
         ActivityInfo info = BRActivity.get(activity).mActivityInfo();
         ContextCompat.fix(activity);
         ActivityCompat.fix(activity);
@@ -387,8 +393,10 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
         Thread t = new Thread(() -> {
             String last = "";
             try {
-                for (int i = 0; i < 140; i++) {
-                    Thread.sleep(150);
+                // 20261217k: 150ms 采样会漏掉同步执行的 EnvUnsafeQuit 判定（<150ms 内完成），
+                // 加密到 60ms、覆盖 ~19s。
+                for (int i = 0; i < 320; i++) {
+                    Thread.sleep(60);
                     StringBuilder sig = new StringBuilder();
                     java.util.Map<Thread, StackTraceElement[]> all = Thread.getAllStackTraces();
                     for (java.util.Map.Entry<Thread, StackTraceElement[]> en : all.entrySet()) {

@@ -254,16 +254,22 @@ public class HookManager {
             try {
                 Slog.d(TAG, "hook: " + value);
                 value.injectHook();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 Slog.d(TAG, "hook error: " + value);
-                
+                // 20261217k: Errors（NoSuchFieldError 等）之前会逃出循环、静默中断后续 hook 安装，
+                // 这里统一兜住并把失败写进 trace，避免再靠 logcat 猜。
+                try {
+                    top.niunaijun.blackbox.core.CrashFileReporter.note(
+                            "[HOOK] fail " + value.getClass().getSimpleName() + " " + e);
+                } catch (Throwable ignored) {
+                }
                 handleHookError(value, e);
             }
         }
     }
 
     
-    private void handleHookError(IInjectHook hook, Exception e) {
+    private void handleHookError(IInjectHook hook, Throwable e) {
         String hookName = hook.getClass().getSimpleName();
         
         
@@ -283,7 +289,7 @@ public class HookManager {
                     Slog.d(TAG, "Attempting to recover hook: " + hookName);
                     hook.injectHook();
                 }
-            } catch (Exception recoveryException) {
+            } catch (Throwable recoveryException) {
                 Slog.e(TAG, "Hook recovery failed: " + hookName, recoveryException);
             }
         }

@@ -221,10 +221,13 @@ static int my_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 // 信号兜底：冷门自杀信号 {STKFLT,XCPU,XFSZ,VTALRM,PROF,IO,PWR,TRAP} 记录后吞掉；
 // 真崩溃信号 {SEGV,ABRT,BUS,ILL,FPE} 记录后重抛；USR1/USR2 等不动（SDK 线程唤醒依赖）
 static void sg_signal_handler(int sig, siginfo_t *info, void *ucontext) {
-    sg_log_raw("[SIGNAL] sig=%d code=%d addr=%p swallowed", sig,
+    bool fatal = (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS || sig == SIGILL || sig == SIGFPE);
+    sg_log_raw("[SIGNAL] sig=%d code=%d addr=%p %s",
+               sig,
                info != nullptr ? info->si_code : 0,
-               info != nullptr ? info->si_addr : nullptr);
-    if (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS || sig == SIGILL || sig == SIGFPE) {
+               info != nullptr ? info->si_addr : nullptr,
+               fatal ? "fatal, re-raise default" : "swallowed");
+    if (fatal) {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = SIG_DFL;
