@@ -31,7 +31,7 @@ jobs:
 
       - name: Install required Android SDK packages
         run: |
-          sdkmanager "platforms;android-37" "build-tools;36.0.0" "ndk;29.0.13846066"
+          sdkmanager --channel=3 "platforms;android-37" "build-tools;36.0.0" "ndk;29.0.13846066"
 
       - name: Build debug APK
         run: |
