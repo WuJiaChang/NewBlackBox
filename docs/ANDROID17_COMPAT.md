@@ -436,3 +436,50 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
   open OK → 相机服务正常，是 SDK 自身打开逻辑/时序问题；
 - trace 头部 `[NLOG]`：上次崩溃的 `[SIGNAL] sig=.. tid=.. pc=..`（含是否 fatal 重抛）；
   必要时再对照设备 `Android/data/top.niunaijun.blackbox/files/logs/native_log.txt`。
+
+### 第十二层日志判读结论（2026-12-18，trace 7531 / server 5280、9758，build 20261218b）
+
+- 本次复测（build `20261218b`，guest pid 7531，宿主 `com.mobile.zcfwnew`，uid 10026/虚拟 10001）：
+  仍会在退出活体约 6s 后闪退（native 致命信号，bionic debuggerd 接管），且**相机始终打不开**。
+- 相机自测结果（新增探针）：
+  - `Camera.getNumberOfCameras()` = 2 正常；
+  - `Camera.open()` 抛 `RuntimeException: Unknown camera error`；
+  - 按 AOSP Camera.java：`native_setup` 返回值既非 `-EACCES` 也非 `-ENODEV` 时统一报此句
+    （`-EBUSY`/`-EINVAL`/JNI 通用 `-1` 均落入此分支），因此无法从 Java 层区分权限/占用/归属失败。
+  - 进程内 `[CAM]` 只有我们的探针走 Camera2 Java（`addListener`/`getConcurrentCameraIds`），
+    没有 `connect` → SDK 与自测的 `Camera.open` 走 native Camera1，绕开 Java binder 代理。
+  - `[CAM] probe` 显示 guest/host 的 Java 权限检查都是 GRANT/0，但 syscall 侧真实 uid 仍需确认。
+- 退出链：15.948 GLThread `CameraRenderer#onSurfaceChanged:26` → `CameraHelper#startPreview:140`
+  → `setResult(CaptureErrorQuit)+finish()`；16.329 main 的 loading 自关；16.353 GL 再失败一次；
+  19.255 main `CmftLiveMainActivity#onStop` 里 `ijiami_cmftlive.NCall#IV` 再次 finish 把 extras
+  改成 `EnvUnsafeQuit`；19.263 destroy Main、19.287 destroy Loading。
+- 闪退时刻：19.29 回到 HomeActivity，25.58 主线程仍有 FT 采样（`Parcel#nativeWriteInterfaceToken`）；
+  **25.707 主线程（pid/tid 7531）出现 `libc: failed to connect to tombstoned: Permission denied` +
+  `missing crash_dump_fallback() in selinux policy?`，25.844 `libunwindstack: Unwinding thread 7657:
+  Timeout waiting for ucontext`**，trace 于 29.453 中断，server 5280 同步死亡并于 34.260 重启为 9758。
+  这是有致命信号发生、由 bionic 的 debuggerd 处理器接手（不是我们的 SelfGuard 处理器）的典型形态：
+  - 若是我们的 `sg_signal_handler`，会先写 `[SIGNAL]` 到 native_log.txt 再重抛；
+  - 实际 logcat 是 debuggerd 自己连接 tombstoned 失败（SELinux 拒绝） → 说明**致命信号处理器
+    在崩溃前被覆盖成了 bionic 默认/壳的处理器**（此前 install 时装上，之后壳/其他组件又 sigaction 回去）。
+  - 因此 `[NLOG]` 回放本场为 0：native_log.txt 里从来没有 `[SIGNAL]` 行。
+- 依时间线，本次崩溃与 `EnvUnsafeQuit` 退出相隔 ~6.4s，是否是壳的延迟自毁/检测仍需下一轮抓到
+  `[SIGNAL] sig/tid/pc/lr/sp` 与 `[SIGNAL-REARM]` 覆盖者模块偏移后才能定论。
+
+本次修改（build `20261218c`，纯诊断）：
+1. `SelfGuardHook.cpp`：新增信号看门狗线程（每 300ms 巡检 SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE），
+   发现处理器不是 `sg_signal_handler` 就用 `dladdr` 记录覆盖者为 `[SIGNAL-REARM] why=watchdog sig=..
+   old=模块+偏移 oldp=.. flags=..` 并重新装回；`sg_signal_handler` 的 `[SIGNAL]` 行增加
+   `lr`/`sp`（连同 pc/tid），并让 `sg_log_raw` 在 fd<0 时惰性 open 日志文件；rev → 20261218c。
+2. `IActivityClientProxy` 相机自测重写为：延迟 1.5s 后 Camera1 `open()` ×3（间隔 700ms，避开与 SDK
+   抢相机）、等到 SDK onDestroy 后再测一次 `#late`，再用宿主上下文通过反射 `Camera.open(0, ctx, 0)`
+   测一次 `#hostctx`；随后用 Camera2 `CameraManager.openCamera` 拿 `onOpened/onError code` 或
+   `CameraAccessException.reason`；并 dump `/proc/self/status` 的 Uid/Gid/TracerPid、
+   `ActivityThread.currentApplication()` 与宿主 context 的 pkg/opPkg/AttributionSource。
+3. `CrashFileReporter`：版本标记 → `20261218c (signal-rearm; cam2-selftest)`。
+
+下次复测看 trace 顶部与新相机日志：
+- `[NLOG] ... [SIGNAL] sig=.. tid=.. pc=.. lr=.. sp=..`：上次闪退的第一现场（拿 pc/lr 用 maps
+  对照模块+偏移定位崩溃点）；同场的 `[SIGNAL-REARM] old=...` 给出是谁把处理器换掉的；
+- `aclient camenv status Uid: ...`：内核视角真实 uid 是否 10026；
+- `camselftest#N open FAIL ...` vs `#late` / `#hostctx` / `[CAM2] onError code=..` /
+  `CameraAccessException reason=`：区分相机权限/占用/Attribution/Metadata 归属，定位相机失败的根因。

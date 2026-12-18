@@ -224,33 +224,248 @@ public class IActivityClientProxy extends ClassInvocationStub {
     }
 
     /**
-     * 20261218b: SDK 以 CaptureErrorQuit 退出时（CameraHelper#startPreview:140 立即失败），
-     * 旁路线程做一次 Camera1 open 自测，把系统真实反馈落 trace：
-     *  - 抛 RuntimeException(Fail to connect to camera service)/SecurityException → 宿主 UID 被相机服务拒绝（权限）；
-     *  - open OK → 相机服务与权限正常，问题在 SDK 自己的打开参数/时序。
+     * 20261218b/c: SDK 以 CaptureErrorQuit 退出时（CameraHelper#startPreview:140 立即失败），
+     * 旁路线程延迟后做 Camera1 自测（避开与 SDK 抢相机），并补充 Camera2 openCamera
+     * 与上下文/AttributionSource 信息，把系统真实反馈落 trace：
+     *  - Camera1 open FAIL 且换了上下文后仍失败 → 宿主 UID 在相机服务侧被拒（权限/归属）；
+     *  - Camera1 open 通过但 SDK 失败 → SDK 自身参数/时序；
+     *  - Camera2 的 error code / CameraAccessException reason 给出具体原因（in use / disabled / permission）。
      */
     private static void cameraSelfTest(String why) {
         try {
-            int n = android.hardware.Camera.getNumberOfCameras();
-            note("aclient camselftest count=" + n + " uid=" + android.os.Process.myUid()
-                    + " pid=" + android.os.Process.myPid() + " why=" + why);
-        } catch (Throwable t) {
-            note("aclient camselftest count-EX " + t);
+            Thread.sleep(1500);
+        } catch (Throwable ignored) {
+        }
+        note("aclient camselftest begin why=" + why);
+        dumpCamEnv();
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+                int n = android.hardware.Camera.getNumberOfCameras();
+                note("aclient camselftest#" + attempt + " count=" + n);
+            } catch (Throwable t) {
+                note("aclient camselftest#" + attempt + " count-EX " + t);
+            }
+            try {
+                android.hardware.Camera c = android.hardware.Camera.open();
+                note("aclient camselftest#" + attempt + " open OK " + c);
+                try {
+                    c.release();
+                } catch (Throwable ignored) {
+                }
+                break;
+            } catch (Throwable t) {
+                Throwable root = t;
+                while (root.getCause() != null && root.getCause() != root) {
+                    root = root.getCause();
+                }
+                note("aclient camselftest#" + attempt + " open FAIL " + t.getClass().getName()
+                        + ": " + t.getMessage() + " root=" + root.getClass().getName() + ": "
+                        + root.getMessage());
+            }
+            try {
+                Thread.sleep(700);
+            } catch (Throwable ignored) {
+            }
+        }
+        // 等 SDK 两个 Activity 都销毁（onDestroy 后才释放相机），再测一次空闲状态下的 open
+        try {
+            Thread.sleep(1200);
+        } catch (Throwable ignored) {
         }
         try {
             android.hardware.Camera c = android.hardware.Camera.open();
-            note("aclient camselftest open OK " + c);
+            note("aclient camselftest#late open OK " + c);
             try {
                 c.release();
             } catch (Throwable ignored) {
+            }
+        } catch (Throwable t) {
+            note("aclient camselftest#late open FAIL " + t.getClass().getName() + ": " + t.getMessage());
+        }
+        // 用宿主上下文（attach 到宿主身份的 AttributionSource）再试一次 Camera1
+        try {
+            android.content.Context hostCtx = top.niunaijun.blackbox.BlackBoxCore.get().getContext();
+            if (hostCtx != null) {
+                Class<?> camCls = Class.forName("android.hardware.Camera");
+                java.lang.reflect.Method m = camCls.getMethod("open", int.class,
+                        android.content.Context.class, int.class);
+                Object c = m.invoke(null, 0, hostCtx, 0);
+                note("aclient camselftest#hostctx open(0) OK " + c);
+                try {
+                    if (c != null) {
+                        c.getClass().getMethod("release").invoke(c);
+                    }
+                } catch (Throwable ignored) {
+                }
+            } else {
+                note("aclient camselftest#hostctx hostCtx=null");
             }
         } catch (Throwable t) {
             Throwable root = t;
             while (root.getCause() != null && root.getCause() != root) {
                 root = root.getCause();
             }
-            note("aclient camselftest open FAIL " + t.getClass().getName() + ": " + t.getMessage()
-                    + " root=" + root.getClass().getName() + ": " + root.getMessage());
+            note("aclient camselftest#hostctx open FAIL " + t.getClass().getName() + ": "
+                    + t.getMessage() + " root=" + root.getClass().getName() + ": " + root.getMessage());
+        }
+        try {
+            Thread.sleep(400);
+        } catch (Throwable ignored) {
+        }
+        camera2SelfTest();
+    }
+
+    private static String callNoArg(Object target, String name) {
+        try {
+            java.lang.reflect.Method m = target.getClass().getMethod(name);
+            m.setAccessible(true);
+            return String.valueOf(m.invoke(target));
+        } catch (Throwable t) {
+            return "EX:" + t;
+        }
+    }
+
+    private static void dumpCamEnv() {
+        try {
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.FileReader("/proc/self/status"));
+            try {
+                String line;
+                int n = 0;
+                while ((line = br.readLine()) != null && n++ < 200) {
+                    if (line.startsWith("Uid:") || line.startsWith("Gid:")
+                            || line.startsWith("TracerPid:")) {
+                        note("aclient camenv status " + line);
+                    }
+                }
+            } finally {
+                br.close();
+            }
+        } catch (Throwable t) {
+            note("aclient camenv status-EX " + t);
+        }
+        try {
+            Object app = null;
+            try {
+                Class<?> at = Class.forName("android.app.ActivityThread");
+                app = at.getMethod("currentApplication").invoke(null);
+            } catch (Throwable ignored) {
+            }
+            if (app instanceof android.content.Context) {
+                android.content.Context c = (android.content.Context) app;
+                note("aclient camenv appCtx pkg=" + c.getPackageName()
+                        + " opPkg=" + c.getOpPackageName()
+                        + " attr=" + callNoArg(c, "getAttributionSource"));
+                android.content.Context ac = c.getApplicationContext();
+                if (ac != null && ac != c) {
+                    note("aclient camenv appCtx2 pkg=" + ac.getPackageName()
+                            + " opPkg=" + ac.getOpPackageName()
+                            + " attr=" + callNoArg(ac, "getAttributionSource"));
+                }
+            } else {
+                note("aclient camenv appCtx=" + app);
+            }
+        } catch (Throwable t) {
+            note("aclient camenv appCtx-EX " + t);
+        }
+        try {
+            android.content.Context hc = top.niunaijun.blackbox.BlackBoxCore.get().getContext();
+            if (hc != null) {
+                note("aclient camenv hostCtx pkg=" + hc.getPackageName()
+                        + " opPkg=" + hc.getOpPackageName()
+                        + " attr=" + callNoArg(hc, "getAttributionSource"));
+            } else {
+                note("aclient camenv hostCtx=null");
+            }
+        } catch (Throwable t) {
+            note("aclient camenv hostCtx-EX " + t);
+        }
+    }
+
+    /** 20261218c: 用 Camera2 打开一次，拿到系统的具体错误码/原因（Camera1 Java 层丢掉了 errno）。 */
+    private static void camera2SelfTest() {
+        final android.os.HandlerThread ht = new android.os.HandlerThread("bbox-cam2");
+        try {
+            android.content.Context ctx = top.niunaijun.blackbox.BlackBoxCore.get().getContext();
+            if (ctx == null) {
+                note("[CAM2] ctx=null");
+                return;
+            }
+            android.hardware.camera2.CameraManager cm =
+                    (android.hardware.camera2.CameraManager) ctx.getSystemService(
+                            android.content.Context.CAMERA_SERVICE);
+            if (cm == null) {
+                note("[CAM2] manager=null");
+                return;
+            }
+            final String[] ids = cm.getCameraIdList();
+            note("[CAM2] ids=" + (ids == null ? "null" : ids.length));
+            if (ids == null || ids.length == 0) {
+                return;
+            }
+            final String id = ids[0];
+            ht.start();
+            android.os.Handler h = new android.os.Handler(ht.getLooper());
+            note("[CAM2] openCamera begin id=" + id);
+            cm.openCamera(id, new android.hardware.camera2.CameraDevice.StateCallback() {
+                @Override
+                public void onOpened(android.hardware.camera2.CameraDevice camera) {
+                    note("[CAM2] onOpened id=" + camera.getId());
+                    try {
+                        camera.close();
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        ht.quitSafely();
+                    } catch (Throwable ignored) {
+                    }
+                }
+
+                @Override
+                public void onDisconnected(android.hardware.camera2.CameraDevice camera) {
+                    note("[CAM2] onDisconnected id=" + camera.getId());
+                    try {
+                        camera.close();
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        ht.quitSafely();
+                    } catch (Throwable ignored) {
+                    }
+                }
+
+                @Override
+                public void onError(android.hardware.camera2.CameraDevice camera, int error) {
+                    note("[CAM2] onError id=" + (camera == null ? "null" : camera.getId())
+                            + " code=" + error);
+                    try {
+                        if (camera != null) camera.close();
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        ht.quitSafely();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, h);
+        } catch (Throwable t) {
+            Throwable root = t;
+            while (root.getCause() != null && root.getCause() != root) {
+                root = root.getCause();
+            }
+            String reason = "";
+            try {
+                if (t instanceof android.hardware.camera2.CameraAccessException) {
+                    reason = " reason=" + ((android.hardware.camera2.CameraAccessException) t).getReason();
+                }
+            } catch (Throwable ignored) {
+            }
+            note("[CAM2] openCamera FAIL " + t.getClass().getName() + ": " + t.getMessage()
+                    + reason + " root=" + root.getClass().getName() + ": " + root.getMessage());
+            try {
+                ht.quitSafely();
+            } catch (Throwable ignored) {
+            }
         }
     }
 

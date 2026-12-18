@@ -59,6 +59,9 @@ static void sg_log_raw(const char *fmt, ...) {
     if (n <= 0) return;
     if (n > (int) sizeof(buf) - 1) n = (int) sizeof(buf) - 1;
     buf[n] = '\n';
+    if (g_raw_log_fd < 0 && g_log_path[0]) {
+        g_raw_log_fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    }
     if (g_raw_log_fd >= 0) {
         ssize_t ignored = write(g_raw_log_fd, buf, (size_t) n + 1);
         (void) ignored;
@@ -224,24 +227,34 @@ static int my_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 static void sg_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     bool fatal = (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS || sig == SIGILL || sig == SIGFPE);
     void *pc = nullptr;
+    void *lr = nullptr;
+    void *sp = nullptr;
     if (ucontext != nullptr) {
         const ucontext_t *uc = reinterpret_cast<const ucontext_t *>(ucontext);
 #if defined(__aarch64__)
         pc = reinterpret_cast<void *>(uc->uc_mcontext.pc);
+        lr = reinterpret_cast<void *>(uc->uc_mcontext.regs[30]);
+        sp = reinterpret_cast<void *>(uc->uc_mcontext.sp);
 #elif defined(__arm__)
         pc = reinterpret_cast<void *>(uc->uc_mcontext.arm_pc);
+        lr = reinterpret_cast<void *>(uc->uc_mcontext.arm_lr);
+        sp = reinterpret_cast<void *>(uc->uc_mcontext.arm_sp);
 #elif defined(__x86_64__)
         pc = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_RIP]);
+        lr = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_RBP]);
+        sp = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_RSP]);
 #elif defined(__i386__)
         pc = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_EIP]);
+        lr = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_EBP]);
+        sp = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_ESP]);
 #endif
     }
-    sg_log_raw("[SIGNAL] sig=%d code=%d addr=%p tid=%d pc=%p %s",
+    sg_log_raw("[SIGNAL] sig=%d code=%d addr=%p tid=%d pc=%p lr=%p sp=%p %s",
                sig,
                info != nullptr ? info->si_code : 0,
                info != nullptr ? info->si_addr : nullptr,
                (int) syscall(__NR_gettid),
-               pc,
+               pc, lr, sp,
                fatal ? "fatal, re-raise default" : "swallowed");
     if (fatal) {
         struct sigaction sa;
@@ -277,6 +290,53 @@ static void install_signal_fallback() {
     sigaction(SIGBUS, &sa, nullptr);
     sigaction(SIGILL, &sa, nullptr);
     sigaction(SIGFPE, &sa, nullptr);
+}
+
+/**
+ * 20261218c: 信号处理器被后来者（爱加密壳/ART 等）覆盖后，真崩溃会走 bionic 的
+ * debuggerd 处理器（logcat 只留 "failed to connect to tombstoned"），我们的
+ * [SIGNAL] 永远不落盘。看门狗线程每 300ms 巡检一次致命信号处理器，被换掉就
+ * 重新装回并记录是谁覆盖的（dladdr 出模块+偏移）。
+ */
+static void check_signal_handlers(const char *why) {
+    static const int sigs[] = {SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE};
+    for (int sig : sigs) {
+        struct sigaction cur;
+        memset(&cur, 0, sizeof(cur));
+        if (sigaction(sig, nullptr, &cur) != 0) continue;
+        bool ours = cur.sa_sigaction == sg_signal_handler && (cur.sa_flags & SA_SIGINFO) != 0;
+        if (ours) continue;
+        char olddesc[192];
+        olddesc[0] = 0;
+        void *oldp = (void *) cur.sa_sigaction;
+        Dl_info di;
+        if (oldp != nullptr && dladdr(oldp, &di) && di.dli_fname != nullptr) {
+            const char *b = strrchr(di.dli_fname, '/');
+            b = b != nullptr ? b + 1 : di.dli_fname;
+            snprintf(olddesc, sizeof(olddesc), "%s+0x%lx", b,
+                     (unsigned long) ((uintptr_t) oldp - (uintptr_t) di.dli_fbase));
+        } else {
+            snprintf(olddesc, sizeof(olddesc), "%p", oldp);
+        }
+        sg_log("[SIGNAL-REARM] why=%s sig=%d old=%s oldp=%p flags=0x%x",
+               why, sig, olddesc[0] != 0 ? olddesc : "null", oldp, cur.sa_flags);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = sg_signal_handler;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        sigaction(sig, &sa, nullptr);
+    }
+}
+
+static void *sg_signal_watchdog(void *arg) {
+    (void) arg;
+    for (;;) {
+        struct timespec ts = {0, 300 * 1000 * 1000};
+        nanosleep(&ts, nullptr);
+        check_signal_handlers("watchdog");
+    }
+    return nullptr;
 }
 
 // ---------------------------------------------------------------- seccomp 守护
@@ -477,7 +537,13 @@ static void install_self_guard_hooks() {
     }
     install_signal_fallback();
     install_seccomp_guard();
-    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261217a (v7 child-safe + self-kill only)");
+    if (orig_pthread_create != nullptr) {
+        pthread_t th;
+        if (orig_pthread_create(&th, nullptr, sg_signal_watchdog, nullptr) == 0) {
+            pthread_detach(th);
+        }
+    }
+    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218c (signal-rearm + pc/lr capture)");
     LOGW("SelfGuard hooks installed");
 }
 
