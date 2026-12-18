@@ -222,10 +222,16 @@ static int my_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 // 真崩溃信号 {SEGV,ABRT,BUS,ILL,FPE} 记录后重抛；USR1/USR2 等不动（SDK 线程唤醒依赖）
 static void sg_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     bool fatal = (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS || sig == SIGILL || sig == SIGFPE);
-    sg_log_raw("[SIGNAL] sig=%d code=%d addr=%p %s",
+    void *pc = nullptr;
+    if (ucontext != nullptr) {
+        pc = reinterpret_cast<void *>(((ucontext_t *) ucontext)->uc_mcontext.pc);
+    }
+    sg_log_raw("[SIGNAL] sig=%d code=%d addr=%p tid=%d pc=%p %s",
                sig,
                info != nullptr ? info->si_code : 0,
                info != nullptr ? info->si_addr : nullptr,
+               (int) gettid(),
+               pc,
                fatal ? "fatal, re-raise default" : "swallowed");
     if (fatal) {
         struct sigaction sa;

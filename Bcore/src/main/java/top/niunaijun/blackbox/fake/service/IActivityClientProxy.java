@@ -199,9 +199,58 @@ public class IActivityClientProxy extends ClassInvocationStub {
                 if (args != null && args.length > 0 && args[0] instanceof IBinder) {
                     BActivityManager.get().onFinishActivity((IBinder) args[0]);
                 }
+                String ex = "";
+                Object data = (args != null && args.length > 2) ? args[2] : null;
+                if (data instanceof Intent) {
+                    try {
+                        android.os.Bundle b = ((Intent) data).getExtras();
+                        if (b != null) {
+                            ex = String.valueOf(b);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (ex.contains("CaptureError")) {
+                    try {
+                        final String why = ex;
+                        new Thread(() -> cameraSelfTest(why), "bbox-camtest").start();
+                    } catch (Throwable ignored) {
+                    }
+                }
             } catch (Throwable ignored) {
             }
             return method.invoke(who, args);
+        }
+    }
+
+    /**
+     * 20261218b: SDK 以 CaptureErrorQuit 退出时（CameraHelper#startPreview:140 立即失败），
+     * 旁路线程做一次 Camera1 open 自测，把系统真实反馈落 trace：
+     *  - 抛 RuntimeException(Fail to connect to camera service)/SecurityException → 宿主 UID 被相机服务拒绝（权限）；
+     *  - open OK → 相机服务与权限正常，问题在 SDK 自己的打开参数/时序。
+     */
+    private static void cameraSelfTest(String why) {
+        try {
+            int n = android.hardware.Camera.getNumberOfCameras();
+            note("aclient camselftest count=" + n + " uid=" + android.os.Process.myUid()
+                    + " pid=" + android.os.Process.myPid() + " why=" + why);
+        } catch (Throwable t) {
+            note("aclient camselftest count-EX " + t);
+        }
+        try {
+            android.hardware.Camera c = android.hardware.Camera.open();
+            note("aclient camselftest open OK " + c);
+            try {
+                c.release();
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable t) {
+            Throwable root = t;
+            while (root.getCause() != null && root.getCause() != root) {
+                root = root.getCause();
+            }
+            note("aclient camselftest open FAIL " + t.getClass().getName() + ": " + t.getMessage()
+                    + " root=" + root.getClass().getName() + ": " + root.getMessage());
         }
     }
 

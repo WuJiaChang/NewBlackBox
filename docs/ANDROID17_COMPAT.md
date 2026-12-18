@@ -390,3 +390,49 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 - 若 `[ACT] finish caller` 仍没有 jklive 栈，说明 SDK 不是走 `Activity.finish()`，看 `invoke FINISH`
   的实际方法名与 `args` 再补钩子；
 - `[FT]` 在 27.0–27.5s 区间应出现 `ACT#finish` / SDK 帧，对照 `finish caller` 定位判定方法。
+
+### 第十一层日志判读结论（2026-12-18，trace 19391 / server 18193、20953，build 20261218a）
+
+- 本次复测（build `20261218a`，guest pid 19391，宿主 App `com.mobile.zcfwnew`）：
+  **finishKeyEvent 钩子生效，SDK 的退出链第一次完整抓到**：
+  - `[HOOK] aclient finishKeyEvent argc=5 args=[0=BinderProxy@.., 1=Integer(0), 2=Intent{extras=Bundle[{quitCode=CaptureErrorQuit}]}, 3=Integer(0), 4=Boolean(false)]`
+    → `[ACT] finish caller(finishActivityWithKeyEvent): android.app.ActivityClient#finishActivity:247
+    android.app.Activity#finish:7896 android.app.Activity#finish:7930
+    com.cmft.jklive.view.CameraHelper#startPreview:140
+    com.cmft.jklive.view.CameraRenderer#onSurfaceChanged:26
+    android.opengl.GLSurfaceView$GLThread#guardedRun:1557`（**09:16:52.128，GLThread 2422**）；
+  - 09:16:52.483 main 线程 `CmftLiveLoadingActivity#onActivityResult` 里 `ijiami_cmftlive.NCall#IV`
+    间接调 `finish()`（LoadingActivity 自关）；
+  - 09:16:52.514 GLThread 再次 `CameraHelper#startPreview:140` → `CaptureErrorQuit`（重复 finish）；
+  - 09:16:53.923 main 线程 `CmftLiveMainActivity#onStop` 里又调一次 finish，Intent extras 被改成
+    `quitCode=EnvUnsafeQuit`；53.926 destroy MainActivity（最终 trace 里看到的是 EnvUnsafeQuit）；
+    54.053 destroy LoadingActivity。
+- 摄像头失败点已定位到 SDK 自己：`CameraRenderer.onSurfaceChanged`（GL 线程，resume 后 99ms）
+  → `CameraHelper.startPreview:140` 同步判定失败 → CaptureErrorQuit。
+  进程内 `[CAM]` 只有我们探针触发的 `addListener/getConcurrentCameraIds`，**SDK 走的不是 Camera2 Java 链路**
+  （否则会命中 `ICameraServiceProxy` 的 `call connect`），疑似 Camera1 native 直连。
+- **8s 后闪退**（同 trace 21522 的形态）：09:16:54 回到 HomeActivity，09:17:01.4 有 Home 页点击，
+  09:17:02.064 main 线程 `libc: failed to connect to tombstoned: Permission denied` +
+  `missing crash_dump_fallback() in selinux policy?`，09:17:02.316
+  `libunwindstack: Unwinding thread 19431: Timeout waiting for ucontext`，guest trace 于 09:17:06.251
+  戛然而止（末段仍是其它线程的 NET/LOC 输出）；无 `[CRASH]/[SHUTDOWN]`，符合致命 native 信号。
+  SelfGuard 的 `[SIGNAL]` 只写 native_log.txt（信号处理器内不能走 JNI），trace 里看不到。
+- server trace 18193 也止于 09:17:04.222，09:17:23 重启为新 :black 进程 20953。
+
+本次修改（build `20261218b`，纯诊断）：
+1. `IActivityClientProxy` 的 `FinishActivityWithKeyEvent` 钩子：解析 args[2] Intent extras，
+   出现 `CaptureError` 时起 `bbox-camtest` 线程做 Camera1 自测（`Camera.getNumberOfCameras()` +
+   `Camera.open()` + `release()`），把成功/异常类名+message 写 `[HOOK] aclient camselftest ...`；
+2. `CrashFileReporter.install()` 打开 trace 后调用 `replayNativeCrash()`：读取
+   `Android/data/top.niunaijun.blackbox/files/logs/native_log.txt` 末尾 32KB，把其中的
+   `[SIGNAL]/[SELF-KILL]/[SIGNAL-SYSCALL]` 行回放为 `[NLOG]` 写进本次 trace（上限 30 行）
+   → 上次进程的 native 崩溃信号直接出现在下次 trace 头部，无需手工导 native_log；
+3. `SelfGuardHook.cpp` `sg_signal_handler` 的 `[SIGNAL]` 行增加 `tid=` 与 `pc=`（ucontext pc，
+   便于定位崩溃线程/指令地址）；
+4. 版本标记升到 `20261218b (cam-selftest; native-log-replay)`。
+
+下次复测看：
+- `[HOOK] aclient camselftest ...`：open FAIL + SecurityException/Fail to connect → 宿主 UID 相机权限被系统拒；
+  open OK → 相机服务正常，是 SDK 自身打开逻辑/时序问题；
+- trace 头部 `[NLOG]`：上次崩溃的 `[SIGNAL] sig=.. tid=.. pc=..`（含是否 fatal 重抛）；
+  必要时再对照设备 `Android/data/top.niunaijun.blackbox/files/logs/native_log.txt`。
