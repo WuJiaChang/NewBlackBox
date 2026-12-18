@@ -43,6 +43,16 @@ public final class CrashFileReporter {
     private static boolean sInstalled;
     private static boolean sCrashLogged;
 
+    /**
+     * 20261217l: writer 打开之前的日志缓冲。
+     * guest 进程里 HookManager.init() 跑在宿主 App.attachBaseContext（早于
+     * BActivityThread.handleBindApplication 的 install()），此前所有 [HOOK] note()
+     * 都因为 sWriter==null 被静默丢弃 → trace 里看不到 guest 侧到底装没装代理。
+     * 现在先缓存，install() 打开文件后一次性回放。
+     */
+    private static final java.util.List<String> sPreLines = new java.util.ArrayList<>();
+    private static final int PRE_LINE_CAP = 500;
+
     private CrashFileReporter() {
     }
 
@@ -59,7 +69,8 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] CrashFileReporter installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261217i (app-list-cold-start-fallback; no-runtime-query-permission)");
+        write(ts() + " [VER] perm-loc-fix=20261218d (cam1-native-errno; cam2-guest-ctx)");
+        flushPre();
         // SelfGuard：拦截加固壳自杀（爱加密 drisk 等 kill(self) 行为）+ 检测线程识别
         try {
             java.io.File base = context != null ? context.getExternalFilesDir(null) : null;
@@ -75,7 +86,69 @@ public final class CrashFileReporter {
         } catch (Throwable t) {
             Slog.w(TAG, "installSelfGuard failed: " + t);
         }
+        try {
+            java.io.File base = context != null ? context.getExternalFilesDir(null) : null;
+            if (base == null) {
+                base = new java.io.File(Environment.getExternalStorageDirectory(),
+                        "Android/data/top.niunaijun.blackbox/files");
+            }
+            replayNativeCrash(new java.io.File(new java.io.File(base, "logs"), "native_log.txt"));
+        } catch (Throwable ignored) {
+        }
         startLogcatFeeder();
+    }
+
+    /**
+     * 20261218b: 上一次运行若死于 native 信号崩溃，SelfGuard 的 [SIGNAL] 只写在
+     * native_log.txt（信号处理器内不能走 JNI，写不进 trace）。本次打开 trace 后把
+     * 上次留下的 [SIGNAL]/[SELF-KILL]/[SIGNAL-SYSCALL] 行回放进来，崩溃原因不用再手工
+     * 导 native_log.txt。
+     */
+    private static void replayNativeCrash(java.io.File f) {
+        try {
+            if (f == null || !f.exists() || f.length() == 0) {
+                return;
+            }
+            byte[] buf;
+            long from = 0;
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
+            try {
+                long len = raf.length();
+                from = Math.max(0, len - 32768);
+                raf.seek(from);
+                int n = (int) (len - from);
+                buf = new byte[n];
+                raf.readFully(buf);
+            } finally {
+                raf.close();
+            }
+            String chunk = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+            String[] lines = chunk.split("\n");
+            int fromIdx = 0;
+            if (from > 0) {
+                // 截断处可能只有半行，跳过第一行
+                int nl = chunk.indexOf('\n');
+                fromIdx = nl >= 0 ? 1 : lines.length;
+            }
+            java.util.List<String> keep = new java.util.ArrayList<>();
+            for (int i = fromIdx; i < lines.length; i++) {
+                String l = lines[i];
+                if (l.contains("[SIGNAL]") || l.contains("[SELF-KILL]")
+                        || l.contains("[SIGNAL-SYSCALL]")) {
+                    keep.add(l);
+                }
+            }
+            if (!keep.isEmpty()) {
+                write(ts() + " [NLOG] prev-run native crash lines from " + f.getAbsolutePath()
+                        + " count=" + keep.size());
+                int start = Math.max(0, keep.size() - 30);
+                for (int i = start; i < keep.size(); i++) {
+                    write(ts() + " [NLOG] " + keep.get(i));
+                }
+            }
+        } catch (Throwable t) {
+            Slog.w(TAG, "replayNativeCrash failed: " + t);
+        }
     }
 
     /** :black 守护进程专用：只开 trace 文件（投递引擎/服务端日志的盲区补丁）。
@@ -91,7 +164,22 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] server-trace installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261217i (app-list-cold-start-fallback; no-runtime-query-permission)");
+        write(ts() + " [VER] perm-loc-fix=20261218d (cam1-native-errno; cam2-guest-ctx)");
+        flushPre();
+    }
+
+    /** 把 install() 之前缓存的日志回放到已打开的 trace。 */
+    private static void flushPre() {
+        synchronized (sLock) {
+            if (sWriter == null || sPreLines.isEmpty()) {
+                return;
+            }
+            for (String l : sPreLines) {
+                sWriter.println(l);
+            }
+            sPreLines.clear();
+            sWriter.flush();
+        }
     }
 
     /** 把客体 App 自己的日志（HTTP/网络/异常报错）喂进 trace，诊断 API 失败用。限流防爆文件。 */
@@ -395,6 +483,8 @@ public final class CrashFileReporter {
             if (sWriter != null) {
                 sWriter.println(line);
                 sWriter.flush();
+            } else if (sPreLines.size() < PRE_LINE_CAP) {
+                sPreLines.add(line);
             }
         }
     }

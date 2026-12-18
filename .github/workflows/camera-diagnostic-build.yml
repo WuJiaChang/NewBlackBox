@@ -1,0 +1,57 @@
+name: Camera diagnostic APK
+
+on:
+  push:
+    branches: [fix/camera2-diagnostics]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Select available compile SDK
+        run: |
+          sed -i 's/compileSdkVersion = 37/compileSdkVersion = 36/' build.gradle
+
+      - name: Install required Android SDK packages
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.13846066"
+
+      - name: Configure runner JDK and build memory
+        run: |
+          sed -i '/^org.gradle.java.home=/d; /^org.gradle.java.installations.paths=/d' gradle.properties
+          sed -i 's/-Xmx896m -XX:MaxMetaspaceSize=256m/-Xmx3g -XX:MaxMetaspaceSize=1g/' gradle.properties
+          echo "Effective Gradle JVM args: $(grep '^org.gradle.jvmargs=' gradle.properties)"
+
+      - name: Build debug APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --max-workers=1 assembleDebug :Bcore:assembleDebug
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NewBlackBox-camera-diagnostic-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14

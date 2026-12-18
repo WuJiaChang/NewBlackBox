@@ -150,3 +150,377 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 4. 日志三路：logcat、Android/data/.../files/logs/native_log.txt、JNI 回调进黑匣子 trace。
 
 已知业界对抗：hook pthread_create 按模块+偏移选择性放行检测线程（电子税务局 App 逆向笔记）。
+
+## 第五层：seccomp v7 后 EnvUnsafeQuit 诊断（2026-12-17）
+
+真机复测确认 seccomp v7 已生效（`which su` 不再收到 SIGSYS），相机权限与 CameraService 均正常
+（`ctxCamPerm=GRANT`、`hostCamPerm check=0 pm=0 appOp=0`、`ids=2`），但 `CmftLiveMainActivity`
+在 resumed 后 0.5–3.4s 内仍以 `quitCode=EnvUnsafeQuit` 结束，未打开相机。
+
+新增最小诊断（定位 SDK 环境风控判定点）：
+1. `IActivityClientProxy` / `ActivityManagerCommonProxy` 的 `finishActivity` 钩子记录应用侧
+   Java 调用栈 `[ACT] finish caller: ...`（含 `com.cmft.jklive` 帧）；
+2. `AppInstrumentation` 启动 `bbox-stk` 采样线程：每 150ms 抓取各线程栈，只保留
+   `com.cmft.` / `com.mobile.` / `com.iwhalecloud.` 帧，帧集合变化时落盘 `[STK] +Nms ...`，最多 20 秒。
+
+### 第六层日志判读结论（2026-12-17，trace 31053）
+
+- 相机链路已通：`[CAM] probe jklive ctxCamPerm=GRANT`、`ids=2`，`[STK]` 采到
+  `com.cmft.jklive.view.CameraRenderer#onDrawFrame:7`，UI 已显示「请将面部对齐到人脸框」，
+  说明预览帧已渲染；首次退出发生在 resumed 后约 0.45s（第二次重试约 0.3s）。
+- 退出方式：SDK `setResult(0, Intent{quitCode=EnvUnsafeQuit})` + `finish()`，
+  `HCallbackStub` 事务为 `PauseActivityItem{finished=true}` + `ActivityResultItem`。
+- **finish 调用栈没抓到**：`[ACT] finish caller` 只有 16:19:00 两条，来自 BlackBox 自己的
+  `BActivityThread#lambda$finishActivity$1`（经 `ActivityManagerCompat`/`IActivityManager` 钩子），
+  没有任何 `com.cmft.*` 帧。原因：Android 14+ 的 `Activity.finish()` 走
+  `ActivityClient.getInstance().finishActivity()` → `IActivityClientController.finishActivity`
+  （缓存字段 `ActivityClient$ActivityClientControllerSingleton.mKnownInstance`），
+  而 `HCallbackProxy.checkActivityClient()` 只写在 `else if (BuildCompat.isS())` 分支，
+  API 37 上 `isTiramisu()` 先命中，该分支成死代码；`IActivityClientProxy.inject()` 也只写
+  `Singleton.mInstance`，对 `mKnownInstance` 无效 → 代理从未生效。
+- `[ENV]` 快照暴露的环境面（后续需处理）：`/proc/self/maps` 含 18 行 `blackbox`
+  （首行 `dalvik-classes.dex extracted ... top.niunaijun.blackbox .../base.apk`）；
+  `/data/data/top.niunaijun.blackbox`、`/data/user/0/top.niunaijun.blackbox` exists=true；
+  guest 的 `dataDir/filesDir/cacheDir` 路径含
+  `/data/user/0/top.niunaijun.blackbox/blackbox/data/user/0/com.mobile.zcfwnew`；
+  退出前 SDK 侧读到 `libc: Access denied finding property "ro.debuggable"/"ro.secure"`；
+  `VirtualSpoof enabled=0`（属性不伪装）。
+- 本次修复：`HCallbackProxy.handleLaunchActivity()` 的 Tiramisu+ 分支补调
+  `checkActivityClient()`；`IActivityClientProxy.inject()` 同时写 `mInstance` 与
+  `mKnownInstance`；新增 `finishActivityAffinity` 钩子；版本标记升到 `20261217j`。
+  下次真机复测应能在 trace 里看到含 `com.cmft.jklive` 帧的 `[ACT] finish caller`。
+
+### 第七层日志判读结论（2026-12-17，trace 21522）
+
+- 本次复测（build `20261217j`）：`CmftLiveLoadingActivity` → `CmftLiveMainActivity`，
+  17:09:23.969 resumed → 17:09:24.102 相机探测（`ctxCamPerm=GRANT`、`ids=2`）→
+  17:09:24.754 destroy，`extras= quitCode=EnvUnsafeQuit`，存活约 0.78s。
+- **`[ACT] finish caller` 仍然只有两条**（17:09:04.564/.567，来自 BlackBox 自己的
+  `BActivityThread#lambda$finishActivity$1`），SDK 的 `finish()` 依然没有经过钩子。
+  说明上一层的修复并未让 `IActivityClientProxy` 真正在位，两条可能路径：
+  1. `IActivityClientProxy.isBadEnv()` 写死返回 `false`，`AppInstrumentation.checkActivity()`
+     里的 `HookManager.checkEnv()` 永远不重装；而 `HCallbackProxy` 里的 `checkActivityClient()`
+     位于 `stubRecord.mActivityInfo != null` 分支内，guest 进程启动真实 Activity 时
+     intent 已是真实 intent、`activityInfo == null`，该分支根本不执行；
+  2. system server 在 bind 之后调用 `ActivityClient.setActivityClientController()`，
+     把 `mKnownInstance` 覆盖回真实控制器，启动期注入的代理被静默顶掉。
+- **新增的进程闪退（重要）**：`EnvUnsafeQuit` 退出后约 8.5s（约 17:09:33.26）发生 native 崩溃，
+  logcat 只留下 `libc: failed to connect to tombstoned: Permission denied`、
+  `missing crash_dump_fallback() in selinux policy?`、
+  `libunwindstack: Unwinding thread 21560: Timeout waiting for ucontext`，
+  随后 guest trace 在 17:09:37.383 戛然而止（无 `[CRASH]`/`[SHUTDOWN]`，符合 native 信号死亡）。
+  SelfGuard 的 `sg_signal_handler` 把致命信号写进 `native_log.txt`（`[SIGNAL] sig=...`，
+  信号处理器内不能走 JNI，所以 trace 里看不到）——下次复测需同时取
+  `Android/data/top.niunaijun.blackbox/files/logs/native_log.txt`。
+
+本次修改（build `20261217k`）：
+1. `IActivityClientProxy.isBadEnv()` 改为真实校验：`getActivityClientController()` 不是
+   `Proxy` 或不是当前代理实例即返回 `true` → `AppInstrumentation.checkActivity()` 每次
+   Activity 创建（早于 onResume）都会触发 `checkEnv` 重装；
+2. `IActivityClientProxy.injectHook()` 增加「已是在位代理则跳过」防重复包裹，并写
+   `[HOOK] aclient inject mInstance=... mKnown=... active=<cls> activeIsProxy=...` 到 trace；
+3. `HCallbackProxy.checkActivityClient()` 收敛为 `HookManager.get().checkEnv(IActivityClientProxy.class)`；
+4. `HookManager.injectAll()` 捕获 `Throwable`（此前 `Error` 会逃出循环、中断后续 hook 安装）
+   并把失败写入 `[HOOK] fail <Proxy> <err>`；
+5. `IActivityClientProxy` 增补 `finishSubActivity` 钩子，`[ACT] finish caller` 带来源方法名；
+6. `bbox-stk` 采样间隔 150ms → 60ms（覆盖约 19s），避免漏掉 <150ms 内同步完成的判定；
+7. SelfGuard `[SIGNAL]` 区分 fatal / swallowed；版本标记升到 `20261217k`。
+
+### 第八层日志判读结论（2026-12-17，trace 16200 / server 14945、18429）
+
+- 本次复测（build `20261217k`，guest pid 16200，宿主 `com.mobile.zcfwnew`）：
+  **没有崩溃**。trace 16200 全程无 `[CRASH]` / `[SHUTDOWN]` / `[SIGNAL]`，
+  17:25:42.529 正常 `[ACT] destroy HomeActivity` 收尾；上一轮（trace 21522）的 native 信号崩溃
+  未复现（SelfGuard 自杀拦截与 seccomp 过滤在本轮生效，不再误杀子进程/自身）。
+- 两次活体认证流程仍以 `quitCode=EnvUnsafeQuit` 退出：
+  - 第 1 次：17:25:07.382 启动 `CmftLiveLoadingActivity` → 10.690 `CmftLiveMainActivity` create
+    → 11.218 `[STK] CameraHelper#startPreview`（相机预览确实启动了）→
+    12.216 destroy MainActivity（`resultCode=0 extras= quitCode=EnvUnsafeQuit`）→ 12.391 destroy LoadingActivity；
+  - 第 2 次：17:25:26.788 LoadingActivity → 30.085 MainActivity → 33.382 `[CAM] probe ids=2` →
+    36.012 destroy MainActivity（`EnvUnsafeQuit`）→ 36.177 destroy LoadingActivity。
+- **`[HOOK] aclient ...` 只出现在 server（`:black`）trace 14945/18429 里，guest trace 16200 一行都没有**；
+  原因不是注入失败被看到，而是**日志被吞**：`HookManager.init()` 在宿主 `App.attachBaseContext`
+  里执行（`BlackBoxCore.doAttachBaseContext`），而 `CrashFileReporter.install()` 在
+  `BActivityThread.handleBindApplication()` 里才打开 trace 文件（trace 16200 第 1 行 17:24:31.220 才是 `[BOOT]`），
+  此前 `CrashFileReporter.write()` 遇到 `sWriter == null` 直接丢弃 → guest 侧 `injectHook()` 的
+  `[HOOK] aclient inject ...` / `[HOOK] fail ...` 全部丢失。server 进程里 `installServer()`
+  在 `doAttachBaseContext` 内先于 `HookManager.init()` 执行，所以 server trace 能看到 `[HOOK]` 行。
+- `[ACT] finish caller(finishActivity)` 在 guest trace 里仍只有 17:24:48.855/.858 两条，来自
+  BlackBox 自身的 `BActivityThread#lambda$finishActivity$1` → `ActivityManagerCompat.finishActivity`
+  → `IActivityManager.finishActivity`（`ActivityManagerCommonProxy` 钩子），
+  **不能证明 `IActivityClientProxy` 在位**；SDK 的 `finish()` 依然没被 `IActivityClientController`
+  代理捕获。可能原因收敛为：
+  1. `IActivityClientProxy` 在 guest 进程 `HookManager.init()` 时注入抛错（被 `injectAll` 的 Throwable
+     捕获，但 note 被吞），或 `injectHook()` 在 `getWho()` 阶段就返回/异常；
+  2. 代理曾装成功，但 `HookManager.init()` 在注册点之前被某个代理构造器异常中断，`mInjectors`
+     里根本没有 `IActivityClientProxy` → `AppInstrumentation.checkActivity()` 的 `checkEnv()` 静默 no-op；
+  3. 代理在位但 SDK 结束 Activity 未走 `ActivityClient.finishActivity`。
+
+本次修改（build `20261217l`）：
+1. `CrashFileReporter` 增加 install 之前的 trace 行缓冲（上限 500 行），`install()`/`installServer()`
+   打开文件后 `flushPre()` 回放 → guest 进程启动阶段的 `[HOOK]` 日志不再丢失；
+2. `IActivityClientProxy` 新增 `probe(where)`（输出 `ctl=<类> isProxy sameAsOurs known=... black/server`）
+   与 `ensureInstalled(where)`（不依赖 HookManager 注册表，controller 不是本代理就直接 `injectHook()`）；
+3. `BActivityThread.handleBindApplication()` 在 `CrashFileReporter.install()` 之后立即调用
+   `probe("bind-before")` → `ensureInstalled("bind")` → `probe("bind-after")`；
+   `AppInstrumentation.checkActivity()` 在 `checkEnv()` 后补 `ensureInstalled("create")` + `probe("create")`；
+4. `HookManager.init()` 把 `IActivityClientProxy` 的注册提前到 `IActivityManagerProxy` 之后，
+   避免后续代理构造器抛错导致它进不了注册表；`BlackBoxCore.doAttachBaseContext()` 给
+   `HookManager.get().init()` 包 try/catch 并写 `[HOOK] init EX ...`；
+5. 版本标记升到 `20261217l`。
+
+下次真机复测看 trace 头部（`[BOOT]` 之后紧跟的回放行）：
+- 有 `[HOOK] aclient inject ...` → 注入成功；看 `probe[bind-after]` 的 `isProxy`/`sameAsOurs`；
+- 有 `[HOOK] fail IActivityClientProxy ...` 或 `[HOOK] init EX ...` → 直接给出失败原因；
+- `probe[...] ctl=...$Stub$Proxy isProxy=false sameAsOurs=false` → 说明被 framework 换回真实控制器，
+  而 `ensureInstalled` 后的 `probe[bind-after]` 应变成 `isProxy=true sameAsOurs=true`；
+- 若 `probe` 显示 `isProxy=true sameAsOurs=true` 但 SDK finish 仍无 `[ACT] finish caller` →
+  说明该 SDK 不走 `ActivityClient.finishActivity`，下一轮改在 `AppInstrumentation.callActivityOnDestroy`
+  里抓 `finish()` 前后的 SDK 栈（或在 `onPause` 时采样 `getIntent()/isFinishing()` 变化）。
+
+### 第九层日志判读结论（2026-12-17，trace 30649 / server 28796、946，build 20261217l）
+
+- 本次复测（build 20261217l，guest pid 30649 = 宿主 `top.niunaijun.blackbox:p0` 进程，宿主 App `com.mobile.zcfwnew`）：
+  **未崩溃**（无 `[CRASH]`/`[SIGNAL]`/`[SHUTDOWN]`，trace 结束于 17:53:47.485 的 FEED dump）。
+- **上一轮（20261217l）的 trace 缓冲与探针生效**：
+  - `[BOOT]` 之后紧跟回放了 install 之前缓冲的 `[NATIVE] [HOOK] aclient inject ...`、
+    `injectHook ok ... $Proxy24 isProxy=true`；
+  - `probe[bind-before]/[bind-after]`、以及每次 Activity 创建的 `probe[create]` 全部是
+    `ctl=$Proxy24 isProxy=true sameAsOurs=true known=$Proxy24 hasInst=true black=true server=false`
+    → **`IActivityClientProxy` 确实已装在位、且 framework 的 `getActivityClientController()` 返回的就是它**。
+- 但 **`[ACT] finish caller` 仍然只有 17:53:07.183/.187 两条**（BlackBox 自己
+  `BActivityThread#lambda$finishActivity$1` → `ActivityManagerCompat` → `IActivityManager` 钩子），
+  而且这次不止 jklive：**SplashActivity（17:52:44.547 destroy）、LoginActivity、HomeActivity、
+  CmftLiveMainActivity、CmftLiveLoadingActivity 全部是正常 `Activity.finish()` 路径结束，
+  没有一条命中 `IActivityClientProxy` 的钩子**。`IActivityManager` 的 `startActivity` 钩子
+  （`[ACT] start ...`）却每条都命中 → 代理机制本身没问题，问题只出在 `IActivityClientController` 这一条链路。
+  → 数据面（字段 = 我们的代理）已证实，**调用面（framework 真的调到 $Proxy24 吗）未被证实**：
+  怀疑 framework 的 `ActivityClient.getActivityClientController().finishActivity(...)`
+  被 ART AOT/JIT 去虚化成直调 `IActivityClientController$Stub$Proxy`，绕过了动态代理。
+- 本次活体流程时间线：
+  - 17:53:14.150 `CmftLiveLoadingActivity` create（token=XPQ-cmit-coop-7ae3c5d38b1847a5aec0cde110c52ca2）
+    → 18.131 start `CmftLiveMainActivity` → 18.352 create（此时 main thread 在 onCreate 里阻塞约 3s：
+    `[STK]` 依次为 onCreate → `CmftUtils#copyFileFromAssets` → `CmftPoseNative#nativePoseInitMap`）
+    → 21.401 700ms 延时探针才被主线程执行（`ctxCamPerm=GRANT`、`hostCamPerm check=0 pm=0 appOp=0`、`ids=2`）
+    → 21.410 `HCallbackStub` 收到 `PauseActivityItem{finished=true}` + `ActivityResultItem{request=10010,result=0,data=Intent}`（17:53:21.459 DestroyActivityItem）
+    → 21.438 `[STK]` 采到 `Sm2Util#sm3hash ← ... ← CmftLiveManage$1#onEvent:259 ← CmftLiveLoadingActivity#onActivityResult`
+    → 24.391 `[ACT] destroy CmftLiveMainActivity extras= quitCode=EnvUnsafeQuit`（主线程被 onActivityResult 里的
+    SM2/网络阻塞约 3s，destroy 事务 24.39 才处理）→ 24.583 destroy CmftLiveLoadingActivity；
+    **本次 `CmftLiveMainActivity` 没有采到 `CameraHelper#startPreview`**（上一轮 16200 有），
+    即 onCreate 同步阶段（block 3s）结束后立即 setResult+finish，相机预览根本没起来。
+- 结论：SDK 在 `CmftLiveMainActivity.onCreate` 末尾（`nativePoseInitMap` 返回后极短时间内）
+  同步 `setResult(0, Intent{quitCode=EnvUnsafeQuit}) + finish()`；60ms 的 `[STK]` 采样、
+  以及 binder 边界钩子都没抓住那一瞬。
+
+本次修改（build `20261217m`，纯诊断、不改变行为）：
+1. `IActivityClientProxy` 覆写 `invoke()` 加调用计数 `sInvokeCount`（`invokeCount()`），
+   首次 30 次调用逐条写 `[HOOK] aclient invoke#N <method> argc=.. thr=..`，第 31–300 次里
+   名字含 finish 的写 `aclient invoke FINISH ...`；`probe()` 行增加 `invoked=N`；
+   `[ACT] destroy` 行增加 `finishing=.. aclientInvoked=..`，destroy 时再 `probe("destroy")`；
+2. `AppInstrumentation` 新增 `callActivityOnResume/OnPause/OnStop` 覆写，各写一条
+   `[ACT] resume|pause|stop <Activity> finishing=.. aclientInvoked=..` 到 trace；
+3. `AppInstrumentation` 新增主线程高频栈采样 `bbox-ft`（2ms/次、覆盖 ~14s、上限 120 条）：
+   从旁路线程 `Looper.getMainLooper().getThread().getStackTrace()`，只保留含
+   `com.cmft./com.mobile./com.iwhalecloud.` 帧或 `android.app.Activity#finish*/setResult` 帧的栈，
+   签名变化即写 `[FT] +Nms <frames> | top=<top frame>`，专门抓 `setResult+finish` 那一瞬的 SDK 调用链；
+4. 版本标记升到 `20261217m`。
+
+下次复测看 trace：
+- `probe[create]/[destroy]` 的 `invoked=` 和 `[HOOK] aclient invoke#1...`：
+  - 若整场 `invoked=0` → framework 调用面完全绕过代理（AOT 去虚化实锤），后续改用
+    非代理路径（`[FT]` 采样定位 SDK 判定点，或 native ArtMethod 替换）；
+  - 若 `invoked>0` 但方法名里没有 `finishActivity` → 看实际调用名，补对应 `@ProxyMethod`；
+- `[FT]` 行：应能看到 `CmftLiveMainActivity#cmlive... <- CmftLiveMainActivity#onCreate` 这类
+  调用链（以及 `ACT#finish/setResult` 帧），直接给出 `EnvUnsafeQuit` 的判定方法。
+
+### 第十层日志判读结论（2026-12-18，trace 9293 / server 7026、12069，build 20261217m）
+
+- 本次复测（build `20261217m`，guest pid 9293 = 宿主 `top.niunaijun.blackbox:p0`，宿主 App `com.mobile.zcfwnew`）：
+  **未崩溃**（无 `[CRASH]`/`[SIGNAL]`/`[SHUTDOWN]`），trace 于 09:03:28.546 `[FEED] dump round=13` 截断
+  （未等到 Cmft 两个 Activity 的 destroy 事务，故本轮 trace 里看不到 `EnvUnsafeQuit` 的 extras）。
+- **上一轮的两个悬案同时有答案：**
+  1. **调用面没有绕过代理**：`[HOOK] aclient invoke#1 ...` 到 `#30` 逐条命中，
+     后续 `probe[create]/[destroy]` 的 `invoked=` 从 1 一路涨到 75+；
+     `finish` 相关调用也全部进了代理（`aclient invoke FINISH ...`）。
+     不存在“ART AOT 去虚化把调用绕开 $Proxy24”的情况。
+  2. **真正的问题：Android 17（vivo API 37）上 `Activity.finish()` 走的不是 `finishActivity`，
+     而是 `IActivityClientController.finishActivityWithKeyEvent`（argc=5）**。
+     整场 trace 里 `finishActivity` 一次都没有出现，`finishActivityWithKeyEvent` 出现了 8 次
+     （Splash 47.981、Login 04.393/04.468/04.688、jklive 27.165/27.521/27.531 等）。
+     我们只钩了 `finishActivity` / `finishActivityAffinity` / `finishSubActivity`，
+     所以：调用栈永远抓不到（`[ACT] finish caller` 只剩 BlackBox 自己的 `IActivityManager` 路径）、
+     `BActivityManager.onFinishActivity(token)` 也没被调到。
+- 本轮时间线（宿主机 09:02:47 起，进程 9293）：
+  - 47.154 `[BOOT]` + `[VER] 20261217m`；47.160/47.161 `probe[bind-before/bind-after] invoked=0`；
+  - 47.467 SplashActivity create → 47.981 `invoke#10 finishActivityWithKeyEvent` → 49.002 destroy Splash（正常）；
+  - 04.393/04.468/04.688 Login/Home/Splash 流转，全部正常 destroy；
+  - 10.135 start `CmftLiveLoadingActivity` → 10.197 create（token=XPQ-cmit-coop-935fd1be11f647e89a20c6dd98000fd2）
+    → `[FT]` 10.265–10.351 `onCreate` → `cmlive000O00000oo`（重试签名的 SM2 计算）；
+  - 21.172 LoadingActivity resume；21.520 start `CmftLiveMainActivity`；21.642 pause Loading；
+    21.686 MainActivity create；21.585–21.627 `[CAM]` 探针（`ctxCamPerm=GRANT`、`hostCamPerm check=0 pm=0 appOp=0`、`getConcurrentCameraIds`、`ids=2`）；
+  - `[FT]` 21.709–21.840：MainActivity.onCreate（`FaceGraphicView#initView`、onCreate:499/647/663、
+    `onCreate:688` → `copyDirectoryFromAssets/copyFileFromAssets` → `CmftPoseNative#nativePoseInitMap`），
+    最后一条 21.840 `BinderProxy#pingBinder`；
+  - 21.840 → 27.077 主线程阻塞约 5.2s（nativePoseInitMap/后续初始化），**`bbox-ft` 采样窗口在 24.25s 已到期**
+    （LoadingActivity create 起 14s），因此 27.165 的 finish 瞬间没有 `[FT]` 采样；
+  - 27.077 MainActivity resume → **27.165 `invoke FINISH finishActivityWithKeyEvent #78`**
+    （resume 后仅 88ms）→ 27.457–27.459 又一次 `[CAM] probe ids=2` →
+    27.481 `[ACT] pause ... finishing=true aclientInvoked=79` → 27.521/27.531 再各一次 finishActivityWithKeyEvent →
+    27.483 `ActivityResultItem{request=10010, result=0, data=Intent has extras}` 交付给 LoadingActivity →
+    27.611 `[ACT] resume HomeActivity`。
+  - 本轮没有采到 `CameraHelper#startPreview`：finish 发生在 resume 后 88ms，早于相机初始化。
+
+本次修改（build `20261218a`，纯诊断）：
+1. `IActivityClientProxy` 新增 `@ProxyMethod("finishActivityWithKeyEvent")` 钩子 `FinishActivityWithKeyEvent`：
+   打印 `aclient finishKeyEvent argc=N args=[...]`（Intent 带 flags/extras、IBinder 打 hash、基本类型打印值），
+   调用 `noteFinishCaller("finishActivityWithKeyEvent")` 记录调用栈，并在 `args[0] instanceof IBinder`
+   时调用 `BActivityManager.get().onFinishActivity(token)`，最后 `method.invoke(who, args)` 透传；
+2. `IActivityClientProxy.invoke()` 增强：任意名字含 `finish` 的调用不再受前 30 次限制，一律写
+   `aclient invoke FINISH <name> argc=.. #N thr=..`；对未知 finish 族方法（OEM 定制）额外补
+   `noteFinishCaller("invoke:<name>")`；
+3. `AppInstrumentation` 的 `bbox-ft` 采样窗口从固定 14s 改为滚动 deadline：每次 jklive 页面
+   create 续期 15s（上限 260 条），线程退出后允许下次 create 重启；本轮 MainActivity create 21.686
+   会把窗口延到 36.686，覆盖 resume→finish；
+4. 版本标记升到 `20261218a (finish-keyevent-hook; ft-window-extend)`。
+
+下次复测直接看：
+- 第一条 `[HOOK] aclient finishKeyEvent argc=5 args=[...]`（jklive 的）后面紧跟的
+  `[ACT] finish caller(finishActivityWithKeyEvent)` → 直接给出 SDK 调 finish 的调用链与行号；
+- `args` 里的 Intent extras（是否 `quitCode=EnvUnsafeQuit`）与 resultCode；
+- 若 `[ACT] finish caller` 仍没有 jklive 栈，说明 SDK 不是走 `Activity.finish()`，看 `invoke FINISH`
+  的实际方法名与 `args` 再补钩子；
+- `[FT]` 在 27.0–27.5s 区间应出现 `ACT#finish` / SDK 帧，对照 `finish caller` 定位判定方法。
+
+### 第十一层日志判读结论（2026-12-18，trace 19391 / server 18193、20953，build 20261218a）
+
+- 本次复测（build `20261218a`，guest pid 19391，宿主 App `com.mobile.zcfwnew`）：
+  **finishKeyEvent 钩子生效，SDK 的退出链第一次完整抓到**：
+  - `[HOOK] aclient finishKeyEvent argc=5 args=[0=BinderProxy@.., 1=Integer(0), 2=Intent{extras=Bundle[{quitCode=CaptureErrorQuit}]}, 3=Integer(0), 4=Boolean(false)]`
+    → `[ACT] finish caller(finishActivityWithKeyEvent): android.app.ActivityClient#finishActivity:247
+    android.app.Activity#finish:7896 android.app.Activity#finish:7930
+    com.cmft.jklive.view.CameraHelper#startPreview:140
+    com.cmft.jklive.view.CameraRenderer#onSurfaceChanged:26
+    android.opengl.GLSurfaceView$GLThread#guardedRun:1557`（**09:16:52.128，GLThread 2422**）；
+  - 09:16:52.483 main 线程 `CmftLiveLoadingActivity#onActivityResult` 里 `ijiami_cmftlive.NCall#IV`
+    间接调 `finish()`（LoadingActivity 自关）；
+  - 09:16:52.514 GLThread 再次 `CameraHelper#startPreview:140` → `CaptureErrorQuit`（重复 finish）；
+  - 09:16:53.923 main 线程 `CmftLiveMainActivity#onStop` 里又调一次 finish，Intent extras 被改成
+    `quitCode=EnvUnsafeQuit`；53.926 destroy MainActivity（最终 trace 里看到的是 EnvUnsafeQuit）；
+    54.053 destroy LoadingActivity。
+- 摄像头失败点已定位到 SDK 自己：`CameraRenderer.onSurfaceChanged`（GL 线程，resume 后 99ms）
+  → `CameraHelper.startPreview:140` 同步判定失败 → CaptureErrorQuit。
+  进程内 `[CAM]` 只有我们探针触发的 `addListener/getConcurrentCameraIds`，**SDK 走的不是 Camera2 Java 链路**
+  （否则会命中 `ICameraServiceProxy` 的 `call connect`），疑似 Camera1 native 直连。
+- **8s 后闪退**（同 trace 21522 的形态）：09:16:54 回到 HomeActivity，09:17:01.4 有 Home 页点击，
+  09:17:02.064 main 线程 `libc: failed to connect to tombstoned: Permission denied` +
+  `missing crash_dump_fallback() in selinux policy?`，09:17:02.316
+  `libunwindstack: Unwinding thread 19431: Timeout waiting for ucontext`，guest trace 于 09:17:06.251
+  戛然而止（末段仍是其它线程的 NET/LOC 输出）；无 `[CRASH]/[SHUTDOWN]`，符合致命 native 信号。
+  SelfGuard 的 `[SIGNAL]` 只写 native_log.txt（信号处理器内不能走 JNI），trace 里看不到。
+- server trace 18193 也止于 09:17:04.222，09:17:23 重启为新 :black 进程 20953。
+
+本次修改（build `20261218b`，纯诊断）：
+1. `IActivityClientProxy` 的 `FinishActivityWithKeyEvent` 钩子：解析 args[2] Intent extras，
+   出现 `CaptureError` 时起 `bbox-camtest` 线程做 Camera1 自测（`Camera.getNumberOfCameras()` +
+   `Camera.open()` + `release()`），把成功/异常类名+message 写 `[HOOK] aclient camselftest ...`；
+2. `CrashFileReporter.install()` 打开 trace 后调用 `replayNativeCrash()`：读取
+   `Android/data/top.niunaijun.blackbox/files/logs/native_log.txt` 末尾 32KB，把其中的
+   `[SIGNAL]/[SELF-KILL]/[SIGNAL-SYSCALL]` 行回放为 `[NLOG]` 写进本次 trace（上限 30 行）
+   → 上次进程的 native 崩溃信号直接出现在下次 trace 头部，无需手工导 native_log；
+3. `SelfGuardHook.cpp` `sg_signal_handler` 的 `[SIGNAL]` 行增加 `tid=` 与 `pc=`（ucontext pc，
+   便于定位崩溃线程/指令地址）；
+4. 版本标记升到 `20261218b (cam-selftest; native-log-replay)`。
+
+下次复测看：
+- `[HOOK] aclient camselftest ...`：open FAIL + SecurityException/Fail to connect → 宿主 UID 相机权限被系统拒；
+  open OK → 相机服务正常，是 SDK 自身打开逻辑/时序问题；
+- trace 头部 `[NLOG]`：上次崩溃的 `[SIGNAL] sig=.. tid=.. pc=..`（含是否 fatal 重抛）；
+  必要时再对照设备 `Android/data/top.niunaijun.blackbox/files/logs/native_log.txt`。
+
+### 第十二层日志判读结论（2026-12-18，trace 7531 / server 5280、9758，build 20261218b）
+
+- 本次复测（build `20261218b`，guest pid 7531，宿主 `com.mobile.zcfwnew`，uid 10026/虚拟 10001）：
+  仍会在退出活体约 6s 后闪退（native 致命信号，bionic debuggerd 接管），且**相机始终打不开**。
+- 相机自测结果（新增探针）：
+  - `Camera.getNumberOfCameras()` = 2 正常；
+  - `Camera.open()` 抛 `RuntimeException: Unknown camera error`；
+  - 按 AOSP Camera.java：`native_setup` 返回值既非 `-EACCES` 也非 `-ENODEV` 时统一报此句
+    （`-EBUSY`/`-EINVAL`/JNI 通用 `-1` 均落入此分支），因此无法从 Java 层区分权限/占用/归属失败。
+  - 进程内 `[CAM]` 只有我们的探针走 Camera2 Java（`addListener`/`getConcurrentCameraIds`），
+    没有 `connect` → SDK 与自测的 `Camera.open` 走 native Camera1，绕开 Java binder 代理。
+  - `[CAM] probe` 显示 guest/host 的 Java 权限检查都是 GRANT/0，但 syscall 侧真实 uid 仍需确认。
+- 退出链：15.948 GLThread `CameraRenderer#onSurfaceChanged:26` → `CameraHelper#startPreview:140`
+  → `setResult(CaptureErrorQuit)+finish()`；16.329 main 的 loading 自关；16.353 GL 再失败一次；
+  19.255 main `CmftLiveMainActivity#onStop` 里 `ijiami_cmftlive.NCall#IV` 再次 finish 把 extras
+  改成 `EnvUnsafeQuit`；19.263 destroy Main、19.287 destroy Loading。
+- 闪退时刻：19.29 回到 HomeActivity，25.58 主线程仍有 FT 采样（`Parcel#nativeWriteInterfaceToken`）；
+  **25.707 主线程（pid/tid 7531）出现 `libc: failed to connect to tombstoned: Permission denied` +
+  `missing crash_dump_fallback() in selinux policy?`，25.844 `libunwindstack: Unwinding thread 7657:
+  Timeout waiting for ucontext`**，trace 于 29.453 中断，server 5280 同步死亡并于 34.260 重启为 9758。
+  这是有致命信号发生、由 bionic 的 debuggerd 处理器接手（不是我们的 SelfGuard 处理器）的典型形态：
+  - 若是我们的 `sg_signal_handler`，会先写 `[SIGNAL]` 到 native_log.txt 再重抛；
+  - 实际 logcat 是 debuggerd 自己连接 tombstoned 失败（SELinux 拒绝） → 说明**致命信号处理器
+    在崩溃前被覆盖成了 bionic 默认/壳的处理器**（此前 install 时装上，之后壳/其他组件又 sigaction 回去）。
+  - 因此 `[NLOG]` 回放本场为 0：native_log.txt 里从来没有 `[SIGNAL]` 行。
+- 依时间线，本次崩溃与 `EnvUnsafeQuit` 退出相隔 ~6.4s，是否是壳的延迟自毁/检测仍需下一轮抓到
+  `[SIGNAL] sig/tid/pc/lr/sp` 与 `[SIGNAL-REARM]` 覆盖者模块偏移后才能定论。
+
+本次修改（build `20261218c`，纯诊断）：
+1. `SelfGuardHook.cpp`：新增信号看门狗线程（每 300ms 巡检 SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE），
+   发现处理器不是 `sg_signal_handler` 就用 `dladdr` 记录覆盖者为 `[SIGNAL-REARM] why=watchdog sig=..
+   old=模块+偏移 oldp=.. flags=..` 并重新装回；`sg_signal_handler` 的 `[SIGNAL]` 行增加
+   `lr`/`sp`（连同 pc/tid），并让 `sg_log_raw` 在 fd<0 时惰性 open 日志文件；rev → 20261218c。
+2. `IActivityClientProxy` 相机自测重写为：延迟 1.5s 后 Camera1 `open()` ×3（间隔 700ms，避开与 SDK
+   抢相机）、等到 SDK onDestroy 后再测一次 `#late`，再用宿主上下文通过反射 `Camera.open(0, ctx, 0)`
+   测一次 `#hostctx`；随后用 Camera2 `CameraManager.openCamera` 拿 `onOpened/onError code` 或
+   `CameraAccessException.reason`；并 dump `/proc/self/status` 的 Uid/Gid/TracerPid、
+   `ActivityThread.currentApplication()` 与宿主 context 的 pkg/opPkg/AttributionSource。
+3. `CrashFileReporter`：版本标记 → `20261218c (signal-rearm; cam2-selftest)`。
+
+下次复测看 trace 顶部与新相机日志：
+- `[NLOG] ... [SIGNAL] sig=.. tid=.. pc=.. lr=.. sp=..`：上次闪退的第一现场（拿 pc/lr 用 maps
+  对照模块+偏移定位崩溃点）；同场的 `[SIGNAL-REARM] old=...` 给出是谁把处理器换掉的；
+- `aclient camenv status Uid: ...`：内核视角真实 uid 是否 10026；
+- `camselftest#N open FAIL ...` vs `#late` / `#hostctx` / `[CAM2] onError code=..` /
+  `CameraAccessException reason=`：区分相机权限/占用/Attribution/Metadata 归属，定位相机失败的根因。
+
+### 第十三层日志判读结论（2026-12-18 17:06，trace 24877 / 17935，server 24636，build 20261218c）
+
+- 本次的好消息：**闪退消失**。`SelfGuardHook` 信号看门狗按预期工作，多处第三方 so 反复覆盖信号处理器都被
+  抓回并记录：`[SIGNAL-REARM] why=watchdog sig=7 old=libijmDataEncryption.so+0x5f168`、
+  `libijmdetect-drisk.so+0x71400`、`libBugly_Native.so+0x860c`、`libwebviewchromium.so+0x653ff8c`、
+  `libexec.so+0x4ad24`；全程无 `[SIGNAL]` 致命信号、无 bionic debuggerd tombstone，进程活到用户手动退出。
+- 但活体仍“一闪就没了”（3 次尝试 17:06:01 / 17:06:25 / 17:06:35，行为完全一致）：
+  - `CmftLiveMainActivity` resume（02.402）后仅 **83ms**，GLThread 走
+    `CameraHelper#startPreview:140` → `setResult(CaptureErrorQuit)+finish()`（02.485）；
+  - `onStop` 里 `ijiami_cmftlive.NCall#IV` 再次 finish 把结果改写成 `EnvUnsafeQuit`（03.658）；
+  - `[UI] 700ms` 已渲染出“请将面部对齐到人脸框”，所以用户感知是“面板一闪”，没有弹错误提示，
+    但 trace 证明 SDK 是拿到 `CaptureErrorQuit` 主动退出的，**不是崩溃**。
+- 相机自测对比（同一 guest 进程 pid 24877）：
+  - Camera1 `Camera.open()` / `open(0)` / `open(1)` / `#late` 全部抛 `RuntimeException: Unknown camera error`；
+  - Camera2 用宿主上下文 `CameraManager.openCamera(0)` **成功**（`[CAM2] onOpened id=0`，多次）；
+  - 结论：相机硬件/服务/宿主权限正常，**是 Camera1 原生路径被相机服务拒绝**；
+    且 Camera1 的 errno 被 Java `Camera.java` 吞成 “Unknown camera error”（只映射 -EACCES/-ENODEV/-ENOSYS）。
+  - `camenv`：`/proc/self/status Uid=10027`（宿主真实 uid），`appCtx pkg=com.mobile.zcfwnew
+    opPkg=top.niunaijun.blackbox`，`hostCtx` 的 AttributionSource 与 appCtx 打印同一对象地址。
+  - 上次的 `#hostctx` 探针无效：Android 17 不存在 `Camera.open(int, Context, int)`（NoSuchMethodException）。
+
+本次修改（build `20261218d`，纯诊断）：
+1. 新增 `Hook/CameraHook.{h,cpp}`（已加入 `Android.mk` 与 `BoxCore.cpp nativeHook()`）：
+   用 `JniHook` 钩住 `android.hardware.Camera#native_setup`，原样记录
+   `[CAM1] native_setup id= hal= pkg= uid= euid= pid= tid= -> ret=<errno>`，
+   并记录 `[CAM1] native_setup hook installed/FAILED`；`JniHook::HookJniFun` 改为返回 bool。
+2. `IActivityClientProxy`：
+   - 相机自测改为 `open(0)`/`open(1)` 各 2 轮 + `#late`，去掉不存在的 `#hostctx`；
+   - `dumpCamMethods()` 打印 `Camera` 所有 native/open 方法签名（校验钩子目标）；
+   - `describeAttr()` 展开 AttributionSource 的 uid/pkg/tag/next；补 `myUid/myTid`、
+     `ActivityThread.currentOpPackageName/currentPackageName`；
+   - Camera2 自测拆成 `host` / `guest`（guest Application 上下文）各开一次，判断归属是否被拒。
+3. `CrashFileReporter`：版本标记 → `20261218d (cam1-native-errno; cam2-guest-ctx)`。
+
+下次复测看：
+- `[CAM1] native_setup ... pkg=<传给 native 的包名> -> ret=<负数 errno>`：
+  `-1 (EPERM)` → 权限/归属被拒（看 pkg 与 uid=10027 是否匹配）；`-16 (EBUSY)` → 被占用；
+  `-22 (EINVAL)` → id/参数问题；若无 `[CAM1]` 行看 `native_setup hook FAILED` + `camenv methods` 签名；
+- `[CAM2:guest]` 若 `openCamera FAIL`/`onError` 而 `[CAM2:host]` 成功 → guest 归属（AttributionSource uid/pkg）被拒；
+- `camenv appCtx attr=...` 的 uid/pkg 展开与 `at currentOpPackageName=`。

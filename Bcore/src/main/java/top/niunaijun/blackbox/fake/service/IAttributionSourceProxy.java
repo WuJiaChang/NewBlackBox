@@ -22,7 +22,8 @@ public class IAttributionSourceProxy extends ClassInvocationStub {
 
     @Override
     protected Object getWho() {
-        
+        Slog.w(TAG, "AttributionSource proxy is NOT installed: this class has no hookable service target; "
+                + "constructor-like annotations cannot intercept AttributionSource construction.");
         return null;
     }
 

@@ -963,7 +963,15 @@ public class BlackBoxCore extends ClientConfiguration {
         
         initVpnService();
         
-        HookManager.get().init();
+        try {
+            HookManager.get().init();
+        } catch (Throwable t) {
+            // 20261217l: 某个代理构造器抛错时不能静默中断后续代理注册，写入 trace 便于定位。
+            try {
+                top.niunaijun.blackbox.core.CrashFileReporter.note("[HOOK] init EX " + t);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     public void doCreate() {

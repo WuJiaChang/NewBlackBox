@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <sys/ucontext.h>
+#include <sys/syscall.h>
 #include <unwind.h>
 #include <jni.h>
 #include "Dobby/dobby.h"
@@ -58,6 +59,9 @@ static void sg_log_raw(const char *fmt, ...) {
     if (n <= 0) return;
     if (n > (int) sizeof(buf) - 1) n = (int) sizeof(buf) - 1;
     buf[n] = '\n';
+    if (g_raw_log_fd < 0 && g_log_path[0]) {
+        g_raw_log_fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    }
     if (g_raw_log_fd >= 0) {
         ssize_t ignored = write(g_raw_log_fd, buf, (size_t) n + 1);
         (void) ignored;
@@ -221,10 +225,38 @@ static int my_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 // 信号兜底：冷门自杀信号 {STKFLT,XCPU,XFSZ,VTALRM,PROF,IO,PWR,TRAP} 记录后吞掉；
 // 真崩溃信号 {SEGV,ABRT,BUS,ILL,FPE} 记录后重抛；USR1/USR2 等不动（SDK 线程唤醒依赖）
 static void sg_signal_handler(int sig, siginfo_t *info, void *ucontext) {
-    sg_log_raw("[SIGNAL] sig=%d code=%d addr=%p swallowed", sig,
+    bool fatal = (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS || sig == SIGILL || sig == SIGFPE);
+    void *pc = nullptr;
+    void *lr = nullptr;
+    void *sp = nullptr;
+    if (ucontext != nullptr) {
+        const ucontext_t *uc = reinterpret_cast<const ucontext_t *>(ucontext);
+#if defined(__aarch64__)
+        pc = reinterpret_cast<void *>(uc->uc_mcontext.pc);
+        lr = reinterpret_cast<void *>(uc->uc_mcontext.regs[30]);
+        sp = reinterpret_cast<void *>(uc->uc_mcontext.sp);
+#elif defined(__arm__)
+        pc = reinterpret_cast<void *>(uc->uc_mcontext.arm_pc);
+        lr = reinterpret_cast<void *>(uc->uc_mcontext.arm_lr);
+        sp = reinterpret_cast<void *>(uc->uc_mcontext.arm_sp);
+#elif defined(__x86_64__)
+        pc = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_RIP]);
+        lr = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_RBP]);
+        sp = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_RSP]);
+#elif defined(__i386__)
+        pc = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_EIP]);
+        lr = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_EBP]);
+        sp = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_ESP]);
+#endif
+    }
+    sg_log_raw("[SIGNAL] sig=%d code=%d addr=%p tid=%d pc=%p lr=%p sp=%p %s",
+               sig,
                info != nullptr ? info->si_code : 0,
-               info != nullptr ? info->si_addr : nullptr);
-    if (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS || sig == SIGILL || sig == SIGFPE) {
+               info != nullptr ? info->si_addr : nullptr,
+               (int) syscall(__NR_gettid),
+               pc, lr, sp,
+               fatal ? "fatal, re-raise default" : "swallowed");
+    if (fatal) {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = SIG_DFL;
@@ -260,10 +292,67 @@ static void install_signal_fallback() {
     sigaction(SIGFPE, &sa, nullptr);
 }
 
+/**
+ * 20261218c: 信号处理器被后来者（爱加密壳/ART 等）覆盖后，真崩溃会走 bionic 的
+ * debuggerd 处理器（logcat 只留 "failed to connect to tombstoned"），我们的
+ * [SIGNAL] 永远不落盘。看门狗线程每 300ms 巡检一次致命信号处理器，被换掉就
+ * 重新装回并记录是谁覆盖的（dladdr 出模块+偏移）。
+ */
+static void check_signal_handlers(const char *why) {
+    static const int sigs[] = {SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE};
+    for (int sig : sigs) {
+        struct sigaction cur;
+        memset(&cur, 0, sizeof(cur));
+        if (sigaction(sig, nullptr, &cur) != 0) continue;
+        bool ours = cur.sa_sigaction == sg_signal_handler && (cur.sa_flags & SA_SIGINFO) != 0;
+        if (ours) continue;
+        char olddesc[192];
+        olddesc[0] = 0;
+        void *oldp = (void *) cur.sa_sigaction;
+        Dl_info di;
+        if (oldp != nullptr && dladdr(oldp, &di) && di.dli_fname != nullptr) {
+            const char *b = strrchr(di.dli_fname, '/');
+            b = b != nullptr ? b + 1 : di.dli_fname;
+            snprintf(olddesc, sizeof(olddesc), "%s+0x%lx", b,
+                     (unsigned long) ((uintptr_t) oldp - (uintptr_t) di.dli_fbase));
+        } else {
+            snprintf(olddesc, sizeof(olddesc), "%p", oldp);
+        }
+        sg_log("[SIGNAL-REARM] why=%s sig=%d old=%s oldp=%p flags=0x%x",
+               why, sig, olddesc[0] != 0 ? olddesc : "null", oldp, cur.sa_flags);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = sg_signal_handler;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        sigaction(sig, &sa, nullptr);
+    }
+}
+
+static void *sg_signal_watchdog(void *arg) {
+    (void) arg;
+    for (;;) {
+        struct timespec ts = {0, 300 * 1000 * 1000};
+        nanosleep(&ts, nullptr);
+        check_signal_handlers("watchdog");
+    }
+    return nullptr;
+}
+
 // ---------------------------------------------------------------- seccomp 守护
 // 壳（爱加密 libexec.so）用裸 svc 指令发 SIGKILL 自杀，绕过 libc 层 hook 且 SIGKILL
 // 不可捕获。seccomp-BPF 在内核层拦截"杀自己"的 kill/tgkill syscall → SIGSYS 陷阱，
-// 处理器记日志并跳过该指令（伪装成功），进程存活。其余 syscall 一律放行。
+// 处理器记日志并跳过该指令（伪装成功），进程存活。
+//
+// 20261217a 修复（真机日志定位）：
+//  - 旧版 v6 对 exit/exit_group 状态≠0 一律 TRAP，且 kill/tkill/tgkill 不校目标 pid。
+//    seccomp 过滤器会被 fork/exec 子进程继承，但子进程 exec 后 SIGSYS 处理器被内核
+//    重置为默认动作。于是 Runtime.exec 出来的 shell/toybox 只要正常返回非 0
+//    （例如 root 检测 `which su` 找不到 su 返回 1 → exit_group(1)）就被 SIGSYS 杀死，
+//    留下 `Cause: seccomp prevented call to disallowed arm64 system call 94` tombstone，
+//    活体 SDK 环境风控据此判定异常并 EnvUnsafeQuit。
+//  - 因此：exit/exit_group 完全放行；kill/tkill/tgkill 仅在信号属于"自杀向"集合且
+//    目标命中当前进程（自身/0/-1/自身进程组、自身 tid/tgid）时才 TRAP，子进程互杀不受影响。
 #if defined(__aarch64__) || defined(__arm__)
 #include <linux/seccomp.h>
 #include <linux/filter.h>
@@ -271,19 +360,13 @@ static void install_signal_fallback() {
 #include <sys/prctl.h>
 
 #if defined(__aarch64__)
-#define SG_NR_EXIT   93
-#define SG_NR_EXITG  94
 #define SG_NR_KILL   129
 #define SG_NR_TKILL  130
 #define SG_NR_TGKILL 131
-#define SG_NR_PIDFD  424
 #else
-#define SG_NR_EXIT   1
-#define SG_NR_EXITG  252
 #define SG_NR_KILL   37
 #define SG_NR_TKILL  238
 #define SG_NR_TGKILL 268
-#define SG_NR_PIDFD  424
 #endif
 
 static void sg_syscall_handler(int sig, siginfo_t *info, void *ucontext) {
@@ -332,24 +415,27 @@ static void install_seccomp_guard() {
             AUDIT_ARCH_ARM;
 #endif
     uint32_t pid = (uint32_t) getpid();
-    // 布局经 38 组用例模拟器验证生成（跳转勿手改）：
-    //   exit/exit_group 状态≠0 → TRAP（状态 0 放行，保护 Runtime.exec 子进程正常退出）
-    //   SIGKILL(9) 全目标 → TRAP；自杀向冷门信号 {5,6,15,16,24,25,26,27,29,30}
-    //   仅自/0/-pgid → TRAP（USR1/USR2/TERM 等放行，SDK 线程唤醒与进程管理不受影响）
+    uint32_t pgrp = (uint32_t) getpgrp();
+    uint32_t pgrp_neg = (uint32_t) (-(int32_t) pgrp);
+    // 行为（经模拟器逐条校验）：
+    //   exit(93)/exit_group(94) 与其余 syscall → ALLOW（不能再误伤子进程退出）
+    //   kill(pid, sig)：
+    //     sig ∈ {SIGKILL,SIGTRAP,SIGABRT,SIGTERM,SIGSTKFLT,SIGXCPU,SIGXFSZ,
+    //             SIGVTALRM,SIGPROF,SIGIO,SIGPWR}
+    //     且 pid ∈ {self, 0, -1, -pgrp} → TRAP；其余目标 → ALLOW
+    //   tkill(tid, sig)：sig 同上且 tid == self → TRAP，其余 ALLOW
+    //   tgkill(tgid, tid, sig)：sig 同上且 tgid == self → TRAP，其余 ALLOW
     struct sock_filter filter[] = {
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 4),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, arch, 0, 53),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, arch, 0, 50),
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_EXIT, 5, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_EXITG, 4, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_KILL, 5, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_TKILL, 20, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_TGKILL, 31, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_PIDFD, 44, 46),
-            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 44, 45),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_KILL, 3, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_TKILL, 19, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_TGKILL, 32, 0),
+            BPF_STMT(BPF_JMP | BPF_JA, 45),
+            // kill: sig danger check
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 24),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9, 43, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9, 10, 0),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 5, 9, 0),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 6, 8, 0),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 15, 7, 0),
@@ -359,25 +445,32 @@ static void install_seccomp_guard() {
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 26, 3, 0),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 27, 2, 0),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 29, 1, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 30, 0, 32),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 30, 0, 33),
+            // kill target: self / 0 / -1 / -pgrp
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, pid, 31, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 30, 0),
-            BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x80000000u, 29, 28),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, pid, 32, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 31, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xffffffffu, 30, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, pgrp_neg, 29, 28),
+            // tkill: sig danger check
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 24),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9, 27, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 5, 26, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 6, 25, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 15, 24, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 16, 23, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 24, 22, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 25, 21, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 26, 20, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 27, 19, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 29, 18, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 30, 17, 16),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9, 10, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 5, 9, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 6, 8, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 15, 7, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 16, 6, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 24, 5, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 25, 4, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 26, 3, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 27, 2, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 29, 1, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 30, 0, 16),
+            // tkill target: tid == self
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, pid, 15, 14),
+            // tgkill: sig danger check
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 32),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9, 15, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9, 10, 0),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 5, 9, 0),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 6, 8, 0),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 15, 7, 0),
@@ -387,11 +480,10 @@ static void install_seccomp_guard() {
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 26, 3, 0),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 27, 2, 0),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 29, 1, 0),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 30, 0, 4),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 30, 0, 2),
+            // tgkill target: tgid == self
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, pid, 3, 2),
-            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 24),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9, 1, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, pid, 1, 0),
             BPF_STMT(BPF_RET | BPF_K, 0x7fff0000u),
             BPF_STMT(BPF_RET | BPF_K, 0x30000u),
     };
@@ -407,8 +499,9 @@ static void install_seccomp_guard() {
         sg_log("[NATIVE] [BOOT] seccomp install FAILED errno=%d", errno);
         return;
     }
-    sg_log("[NATIVE] [BOOT] seccomp-v6 installed ok pid=%u insns=%d", pid, (int) prog.len);
-    LOGW("seccomp self-kill filter installed, pid=%u", pid);
+    sg_log("[NATIVE] [BOOT] seccomp-v7 installed ok pid=%u pgrp=%u insns=%d",
+           pid, pgrp, (int) prog.len);
+    LOGW("seccomp self-kill filter installed, pid=%u pgrp=%u", pid, pgrp);
 }
 #else
 static void install_seccomp_guard() {}
@@ -444,7 +537,13 @@ static void install_self_guard_hooks() {
     }
     install_signal_fallback();
     install_seccomp_guard();
-    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261214f (v6 async-safe + quark-safe)");
+    if (orig_pthread_create != nullptr) {
+        pthread_t th;
+        if (orig_pthread_create(&th, nullptr, sg_signal_watchdog, nullptr) == 0) {
+            pthread_detach(th);
+        }
+    }
+    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218c (signal-rearm + pc/lr capture)");
     LOGW("SelfGuard hooks installed");
 }
 
