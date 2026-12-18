@@ -483,3 +483,44 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 - `aclient camenv status Uid: ...`：内核视角真实 uid 是否 10026；
 - `camselftest#N open FAIL ...` vs `#late` / `#hostctx` / `[CAM2] onError code=..` /
   `CameraAccessException reason=`：区分相机权限/占用/Attribution/Metadata 归属，定位相机失败的根因。
+
+### 第十三层日志判读结论（2026-12-18 17:06，trace 24877 / 17935，server 24636，build 20261218c）
+
+- 本次的好消息：**闪退消失**。`SelfGuardHook` 信号看门狗按预期工作，多处第三方 so 反复覆盖信号处理器都被
+  抓回并记录：`[SIGNAL-REARM] why=watchdog sig=7 old=libijmDataEncryption.so+0x5f168`、
+  `libijmdetect-drisk.so+0x71400`、`libBugly_Native.so+0x860c`、`libwebviewchromium.so+0x653ff8c`、
+  `libexec.so+0x4ad24`；全程无 `[SIGNAL]` 致命信号、无 bionic debuggerd tombstone，进程活到用户手动退出。
+- 但活体仍“一闪就没了”（3 次尝试 17:06:01 / 17:06:25 / 17:06:35，行为完全一致）：
+  - `CmftLiveMainActivity` resume（02.402）后仅 **83ms**，GLThread 走
+    `CameraHelper#startPreview:140` → `setResult(CaptureErrorQuit)+finish()`（02.485）；
+  - `onStop` 里 `ijiami_cmftlive.NCall#IV` 再次 finish 把结果改写成 `EnvUnsafeQuit`（03.658）；
+  - `[UI] 700ms` 已渲染出“请将面部对齐到人脸框”，所以用户感知是“面板一闪”，没有弹错误提示，
+    但 trace 证明 SDK 是拿到 `CaptureErrorQuit` 主动退出的，**不是崩溃**。
+- 相机自测对比（同一 guest 进程 pid 24877）：
+  - Camera1 `Camera.open()` / `open(0)` / `open(1)` / `#late` 全部抛 `RuntimeException: Unknown camera error`；
+  - Camera2 用宿主上下文 `CameraManager.openCamera(0)` **成功**（`[CAM2] onOpened id=0`，多次）；
+  - 结论：相机硬件/服务/宿主权限正常，**是 Camera1 原生路径被相机服务拒绝**；
+    且 Camera1 的 errno 被 Java `Camera.java` 吞成 “Unknown camera error”（只映射 -EACCES/-ENODEV/-ENOSYS）。
+  - `camenv`：`/proc/self/status Uid=10027`（宿主真实 uid），`appCtx pkg=com.mobile.zcfwnew
+    opPkg=top.niunaijun.blackbox`，`hostCtx` 的 AttributionSource 与 appCtx 打印同一对象地址。
+  - 上次的 `#hostctx` 探针无效：Android 17 不存在 `Camera.open(int, Context, int)`（NoSuchMethodException）。
+
+本次修改（build `20261218d`，纯诊断）：
+1. 新增 `Hook/CameraHook.{h,cpp}`（已加入 `Android.mk` 与 `BoxCore.cpp nativeHook()`）：
+   用 `JniHook` 钩住 `android.hardware.Camera#native_setup`，原样记录
+   `[CAM1] native_setup id= hal= pkg= uid= euid= pid= tid= -> ret=<errno>`，
+   并记录 `[CAM1] native_setup hook installed/FAILED`；`JniHook::HookJniFun` 改为返回 bool。
+2. `IActivityClientProxy`：
+   - 相机自测改为 `open(0)`/`open(1)` 各 2 轮 + `#late`，去掉不存在的 `#hostctx`；
+   - `dumpCamMethods()` 打印 `Camera` 所有 native/open 方法签名（校验钩子目标）；
+   - `describeAttr()` 展开 AttributionSource 的 uid/pkg/tag/next；补 `myUid/myTid`、
+     `ActivityThread.currentOpPackageName/currentPackageName`；
+   - Camera2 自测拆成 `host` / `guest`（guest Application 上下文）各开一次，判断归属是否被拒。
+3. `CrashFileReporter`：版本标记 → `20261218d (cam1-native-errno; cam2-guest-ctx)`。
+
+下次复测看：
+- `[CAM1] native_setup ... pkg=<传给 native 的包名> -> ret=<负数 errno>`：
+  `-1 (EPERM)` → 权限/归属被拒（看 pkg 与 uid=10027 是否匹配）；`-16 (EBUSY)` → 被占用；
+  `-22 (EINVAL)` → id/参数问题；若无 `[CAM1]` 行看 `native_setup hook FAILED` + `camenv methods` 签名；
+- `[CAM2:guest]` 若 `openCamera FAIL`/`onError` 而 `[CAM2:host]` 成功 → guest 归属（AttributionSource uid/pkg）被拒；
+- `camenv appCtx attr=...` 的 uid/pkg 展开与 `at currentOpPackageName=`。
