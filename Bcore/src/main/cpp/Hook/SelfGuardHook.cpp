@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <sys/ucontext.h>
+#include <sys/syscall.h>
 #include <unwind.h>
 #include <jni.h>
 #include "Dobby/dobby.h"
@@ -224,13 +225,22 @@ static void sg_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     bool fatal = (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS || sig == SIGILL || sig == SIGFPE);
     void *pc = nullptr;
     if (ucontext != nullptr) {
-        pc = reinterpret_cast<void *>(((ucontext_t *) ucontext)->uc_mcontext.pc);
+        const ucontext_t *uc = reinterpret_cast<const ucontext_t *>(ucontext);
+#if defined(__aarch64__)
+        pc = reinterpret_cast<void *>(uc->uc_mcontext.pc);
+#elif defined(__arm__)
+        pc = reinterpret_cast<void *>(uc->uc_mcontext.arm_pc);
+#elif defined(__x86_64__)
+        pc = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_RIP]);
+#elif defined(__i386__)
+        pc = reinterpret_cast<void *>(uc->uc_mcontext.gregs[REG_EIP]);
+#endif
     }
     sg_log_raw("[SIGNAL] sig=%d code=%d addr=%p tid=%d pc=%p %s",
                sig,
                info != nullptr ? info->si_code : 0,
                info != nullptr ? info->si_addr : nullptr,
-               (int) gettid(),
+               (int) syscall(__NR_gettid),
                pc,
                fatal ? "fatal, re-raise default" : "swallowed");
     if (fatal) {
