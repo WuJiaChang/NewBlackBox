@@ -110,10 +110,11 @@ public final class CrashFileReporter {
                 return;
             }
             byte[] buf;
+            long from = 0;
             java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
             try {
                 long len = raf.length();
-                long from = Math.max(0, len - 32768);
+                from = Math.max(0, len - 32768);
                 raf.seek(from);
                 int n = (int) (len - from);
                 buf = new byte[n];
