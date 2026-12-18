@@ -332,3 +332,61 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
   - 若 `invoked>0` 但方法名里没有 `finishActivity` → 看实际调用名，补对应 `@ProxyMethod`；
 - `[FT]` 行：应能看到 `CmftLiveMainActivity#cmlive... <- CmftLiveMainActivity#onCreate` 这类
   调用链（以及 `ACT#finish/setResult` 帧），直接给出 `EnvUnsafeQuit` 的判定方法。
+
+### 第十层日志判读结论（2026-12-18，trace 9293 / server 7026、12069，build 20261217m）
+
+- 本次复测（build `20261217m`，guest pid 9293 = 宿主 `top.niunaijun.blackbox:p0`，宿主 App `com.mobile.zcfwnew`）：
+  **未崩溃**（无 `[CRASH]`/`[SIGNAL]`/`[SHUTDOWN]`），trace 于 09:03:28.546 `[FEED] dump round=13` 截断
+  （未等到 Cmft 两个 Activity 的 destroy 事务，故本轮 trace 里看不到 `EnvUnsafeQuit` 的 extras）。
+- **上一轮的两个悬案同时有答案：**
+  1. **调用面没有绕过代理**：`[HOOK] aclient invoke#1 ...` 到 `#30` 逐条命中，
+     后续 `probe[create]/[destroy]` 的 `invoked=` 从 1 一路涨到 75+；
+     `finish` 相关调用也全部进了代理（`aclient invoke FINISH ...`）。
+     不存在“ART AOT 去虚化把调用绕开 $Proxy24”的情况。
+  2. **真正的问题：Android 17（vivo API 37）上 `Activity.finish()` 走的不是 `finishActivity`，
+     而是 `IActivityClientController.finishActivityWithKeyEvent`（argc=5）**。
+     整场 trace 里 `finishActivity` 一次都没有出现，`finishActivityWithKeyEvent` 出现了 8 次
+     （Splash 47.981、Login 04.393/04.468/04.688、jklive 27.165/27.521/27.531 等）。
+     我们只钩了 `finishActivity` / `finishActivityAffinity` / `finishSubActivity`，
+     所以：调用栈永远抓不到（`[ACT] finish caller` 只剩 BlackBox 自己的 `IActivityManager` 路径）、
+     `BActivityManager.onFinishActivity(token)` 也没被调到。
+- 本轮时间线（宿主机 09:02:47 起，进程 9293）：
+  - 47.154 `[BOOT]` + `[VER] 20261217m`；47.160/47.161 `probe[bind-before/bind-after] invoked=0`；
+  - 47.467 SplashActivity create → 47.981 `invoke#10 finishActivityWithKeyEvent` → 49.002 destroy Splash（正常）；
+  - 04.393/04.468/04.688 Login/Home/Splash 流转，全部正常 destroy；
+  - 10.135 start `CmftLiveLoadingActivity` → 10.197 create（token=XPQ-cmit-coop-935fd1be11f647e89a20c6dd98000fd2）
+    → `[FT]` 10.265–10.351 `onCreate` → `cmlive000O00000oo`（重试签名的 SM2 计算）；
+  - 21.172 LoadingActivity resume；21.520 start `CmftLiveMainActivity`；21.642 pause Loading；
+    21.686 MainActivity create；21.585–21.627 `[CAM]` 探针（`ctxCamPerm=GRANT`、`hostCamPerm check=0 pm=0 appOp=0`、`getConcurrentCameraIds`、`ids=2`）；
+  - `[FT]` 21.709–21.840：MainActivity.onCreate（`FaceGraphicView#initView`、onCreate:499/647/663、
+    `onCreate:688` → `copyDirectoryFromAssets/copyFileFromAssets` → `CmftPoseNative#nativePoseInitMap`），
+    最后一条 21.840 `BinderProxy#pingBinder`；
+  - 21.840 → 27.077 主线程阻塞约 5.2s（nativePoseInitMap/后续初始化），**`bbox-ft` 采样窗口在 24.25s 已到期**
+    （LoadingActivity create 起 14s），因此 27.165 的 finish 瞬间没有 `[FT]` 采样；
+  - 27.077 MainActivity resume → **27.165 `invoke FINISH finishActivityWithKeyEvent #78`**
+    （resume 后仅 88ms）→ 27.457–27.459 又一次 `[CAM] probe ids=2` →
+    27.481 `[ACT] pause ... finishing=true aclientInvoked=79` → 27.521/27.531 再各一次 finishActivityWithKeyEvent →
+    27.483 `ActivityResultItem{request=10010, result=0, data=Intent has extras}` 交付给 LoadingActivity →
+    27.611 `[ACT] resume HomeActivity`。
+  - 本轮没有采到 `CameraHelper#startPreview`：finish 发生在 resume 后 88ms，早于相机初始化。
+
+本次修改（build `20261218a`，纯诊断）：
+1. `IActivityClientProxy` 新增 `@ProxyMethod("finishActivityWithKeyEvent")` 钩子 `FinishActivityWithKeyEvent`：
+   打印 `aclient finishKeyEvent argc=N args=[...]`（Intent 带 flags/extras、IBinder 打 hash、基本类型打印值），
+   调用 `noteFinishCaller("finishActivityWithKeyEvent")` 记录调用栈，并在 `args[0] instanceof IBinder`
+   时调用 `BActivityManager.get().onFinishActivity(token)`，最后 `method.invoke(who, args)` 透传；
+2. `IActivityClientProxy.invoke()` 增强：任意名字含 `finish` 的调用不再受前 30 次限制，一律写
+   `aclient invoke FINISH <name> argc=.. #N thr=..`；对未知 finish 族方法（OEM 定制）额外补
+   `noteFinishCaller("invoke:<name>")`；
+3. `AppInstrumentation` 的 `bbox-ft` 采样窗口从固定 14s 改为滚动 deadline：每次 jklive 页面
+   create 续期 15s（上限 260 条），线程退出后允许下次 create 重启；本轮 MainActivity create 21.686
+   会把窗口延到 36.686，覆盖 resume→finish；
+4. 版本标记升到 `20261218a (finish-keyevent-hook; ft-window-extend)`。
+
+下次复测直接看：
+- 第一条 `[HOOK] aclient finishKeyEvent argc=5 args=[...]`（jklive 的）后面紧跟的
+  `[ACT] finish caller(finishActivityWithKeyEvent)` → 直接给出 SDK 调 finish 的调用链与行号；
+- `args` 里的 Intent extras（是否 `quitCode=EnvUnsafeQuit`）与 resultCode；
+- 若 `[ACT] finish caller` 仍没有 jklive 栈，说明 SDK 不是走 `Activity.finish()`，看 `invoke FINISH`
+  的实际方法名与 `args` 再补钩子；
+- `[FT]` 在 27.0–27.5s 区间应出现 `ACT#finish` / SDK 帧，对照 `finish caller` 定位判定方法。

@@ -484,15 +484,22 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
     }
 
     private static volatile boolean sFastSamplerStarted = false;
+    private static volatile long sFastSamplerDeadline = 0;
+    private static volatile int sFastSamplerNotes = 0;
 
     /**
-     * 20261217m: 主线程高频栈采样（约 2ms 一次，覆盖 jklive 存活期 ~14s）。
+     * 20261217m: 主线程高频栈采样（约 2ms 一次），覆盖 jklive 存活期。
      * 背景：jklive 在 onCreate 末尾极短时间内同步执行 setResult(EnvUnsafeQuit)+finish，
      * 60ms 的 [STK] 采样和所有 binder 边界钩子都抓不到那一瞬。这里从旁路线程直接抓主线程
      * Java 栈，只保留含 SDK 帧（com.cmft./com.mobile./com.iwhalecloud.）或 Activity.finish/
      * setResult 帧的采样，签名变化时落盘 [FT]。
+     * 20261218a: 采样窗口改为按 jklive 页面创建续期的滚动 deadline（每次 create +15s）。
+     * 上一轮 LoadingActivity create 后 14s 窗口在 24.25s 就结束了，而 MainActivity 的
+     * onResume 在 27.077s、finish 在 27.165s → 关键瞬间完全没有采样；改为续期后，
+     * MainActivity create（21.686s）把 deadline 推到 36.686s，覆盖 resume→finish。
      */
     private static void startJkliveFastSampler() {
+        sFastSamplerDeadline = android.os.SystemClock.elapsedRealtime() + 15000;
         if (sFastSamplerStarted) {
             return;
         }
@@ -500,12 +507,11 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
         final long start = android.os.SystemClock.elapsedRealtime();
         Thread t = new Thread(() -> {
             String last = "";
-            int notes = 0;
             try {
                 Thread main = android.os.Looper.getMainLooper().getThread();
-                while (notes < 120) {
+                while (sFastSamplerNotes < 260) {
                     Thread.sleep(2);
-                    if (android.os.SystemClock.elapsedRealtime() - start > 14000) {
+                    if (android.os.SystemClock.elapsedRealtime() > sFastSamplerDeadline) {
                         break;
                     }
                     StackTraceElement[] st;
@@ -545,10 +551,12 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
                         top.niunaijun.blackbox.core.CrashFileReporter.note("[FT] +" + dt
                                 + "ms " + cur + " | top=" + st[0].getClassName() + "#"
                                 + st[0].getMethodName() + ":" + st[0].getLineNumber());
-                        notes++;
+                        sFastSamplerNotes++;
                     }
                 }
             } catch (Throwable ignored) {
+            } finally {
+                sFastSamplerStarted = false;
             }
         }, "bbox-ft");
         t.setDaemon(true);

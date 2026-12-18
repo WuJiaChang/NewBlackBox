@@ -1,6 +1,7 @@
 package top.niunaijun.blackbox.fake.service;
 
 import android.app.ActivityManager;
+import android.content.Intent;
 import android.os.IBinder;
 
 import java.lang.reflect.Method;
@@ -150,9 +151,15 @@ public class IActivityClientProxy extends ClassInvocationStub {
             if (c <= 30) {
                 note("aclient invoke#" + c + " " + n + " argc=" + (args == null ? 0 : args.length)
                         + " thr=" + Thread.currentThread().getName());
-            } else if (n.toLowerCase().contains("finish") && c <= 300) {
+            }
+            if (n.toLowerCase().contains("finish") && c > 30) {
                 note("aclient invoke FINISH " + n + " argc=" + (args == null ? 0 : args.length)
-                        + " #" + c);
+                        + " #" + c + " thr=" + Thread.currentThread().getName());
+                if (!n.equals("finishActivityWithKeyEvent") && !n.equals("finishActivity")
+                        && !n.equals("finishActivityAffinity") && !n.equals("finishSubActivity")) {
+                    // 未知的 finish 族方法（OEM 定制）：至少把调用栈留下来
+                    noteFinishCaller("invoke:" + n);
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -173,6 +180,60 @@ public class IActivityClientProxy extends ClassInvocationStub {
             BActivityManager.get().onFinishActivity(token);
             return method.invoke(who, args);
         }
+    }
+
+    /**
+     * 20261218a: Android 17（vivo API 37）上 Activity.finish() 走的不是 finishActivity，而是
+     * IActivityClientController.finishActivityWithKeyEvent（argc=5）。此前只钩 finishActivity，
+     * 导致所有 finish（含 jklive 的 EnvUnsafeQuit 退出）都命中不到钩子：既拿不到调用栈，
+     * 也没触发 onFinishActivity。这里按方法名钩住并打印全部参数（含 Intent extras）。
+     */
+    @ProxyMethod("finishActivityWithKeyEvent")
+    public static class FinishActivityWithKeyEvent extends MethodHook {
+        @Override
+        protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            try {
+                note("aclient finishKeyEvent argc=" + (args == null ? 0 : args.length)
+                        + " args=" + describeArgs(args));
+                IActivityClientProxy.noteFinishCaller("finishActivityWithKeyEvent");
+                if (args != null && args.length > 0 && args[0] instanceof IBinder) {
+                    BActivityManager.get().onFinishActivity((IBinder) args[0]);
+                }
+            } catch (Throwable ignored) {
+            }
+            return method.invoke(who, args);
+        }
+    }
+
+    private static String describeArgs(Object[] args) {
+        if (args == null) {
+            return "null";
+        }
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < args.length; i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            Object a = args[i];
+            if (a == null) {
+                sb.append(i).append("=null");
+                continue;
+            }
+            sb.append(i).append('=').append(a.getClass().getSimpleName());
+            if (a instanceof Intent) {
+                try {
+                    sb.append("{flags=0x").append(Integer.toHexString(((Intent) a).getFlags()))
+                            .append(" extras=").append(((Intent) a).getExtras()).append('}');
+                } catch (Throwable t) {
+                    sb.append("{?}");
+                }
+            } else if (a instanceof IBinder) {
+                sb.append('@').append(Integer.toHexString(System.identityHashCode(a)));
+            } else if (a instanceof Integer || a instanceof Boolean || a instanceof String) {
+                sb.append('(').append(a).append(')');
+            }
+        }
+        return sb.append(']').toString();
     }
 
     /** Activity.finishAffinity() 走 finishActivityAffinity，同样记录调用栈 */
