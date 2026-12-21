@@ -718,3 +718,41 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
   以及 `getCameraInfo` 返回后是否还有 `ICamera` 的 `sendCommand`（disp=180 的情况）；
 - `[SIGACT-CHAIN]` 是否取代了那 120 条 `[SIGACT-BLOCK] sig=31`；
 - `[SIGSYS] unexpected` 是否出现（第三方 SIGSYS 被正确转交就不会有）。
+
+## 第十八层（2026-12-21 14:29 trace 13626，build 20261218h 复测）
+
+- **好消息：无闪退，SIGSYS 链式托管生效**。
+  - `[SIGACT-CHAIN] sig=31 new=libgui.so+0x1b23d0 (stored, ours kept)` 出现 23 次（每帧一次），
+    上一次刷屏的 120 条被吞，没有 `[SIGSYS] unexpected`，也没有 `[SIGNAL]`；
+  - `[SIGACT-BLOCK]` 只剩 Bugly（sig 4/6/7/8/11）与 webviewchromium（sig 4/6/7/8/11+31 链式）等
+    第三方装致命信号 handler，属预期拦截；
+  - 活体流程正常结束：14:29:51.122 `CameraHelper#startPreview` 内 `finish()` →
+    `CaptureErrorQuit` → 14:29:54.651 `NCall#IV` 在 `CmftLiveMainActivity.onStop` 覆盖为
+    `EnvUnsafeQuit`，14:29:54.78 两个 Activity 正常 destroy，应用返回 HomeActivity。
+- **Camera1 `native_setup` 仍是 `ret=-1`**，且发现 compat 参数的硬约束：
+  - `compatObj=1`（`CameraCompatibilityInfo`）→ `ret=-1`；
+  - `compatObj=0`（`#hostctx` 反射无参构造失败传 null）→ `ret=-22`（EINVAL）。
+    说明 API 37 的 `native_setup` 在 compat 为 null 时直接返回 `-22`，补丁侧别指望用 null 绕过。
+  - `attr` Parcel 仍是 `size=108`、Java 侧 `readInt` 首个字段读出 `108`（等于 dataSize），
+    即 Android 17 的 Parcel 原始缓冲区开头有个 int32 头，payload 从偏移 4 开始。
+- **`[CAMTX]` 零命中**：只有 1 条安装日志
+  `hooks ... IPCThreadState::transact -> ok addr=0x70b1772838 orig=0x70b584812c`，
+  之后没有任何相机事务（连 Camera2 的 Java 侧 `getCameraCharacteristics`/`connectDevice` 都没抓到）。
+  说明 API 37 上 C++ 代理事务不走导出的 `IPCThreadState::transact`（被 LTO 内联/非实际入口）。
+
+本次修改（build `20261218i`，纯诊断）：
+1. `CameraHook.cpp`：
+   - 新增 `BpBinder::transact`（`_ZN7android8BpBinder8transactEjRKNS_6ParcelEPS1_j`）钩子（所有
+     C++/AIDL-NDK/Java BinderProxy 事务的必经虚函数），与 `IPCThreadState::transact` 共用
+     `tx_scan`/`tx_after`，以 `thread_local g_tx_lock` 防重入（BpBinder 内部再进 IPCThreadState 直接走 orig）；
+   - token 扫描支持前导头部偏移 0/4/8（兼容 dataSize 头），长度上限放宽到 96；
+   - 新增 `[CAMTX] probe#n/total h= code= ret= tok=`：前 6 条非相机事务无条件记录，用来证明钩子
+     确实在跑并暴露真实 token 文本；相机事务日志格式增 `h=`（BpBinder 层记 -1）；
+   - 安装日志合并为 `[CAMTX] hooks ipc=%d(addr=%p) bp=%d(addr=%p) orig=%p/%p`。
+2. `CrashFileReporter.java` / `SelfGuardHook.cpp`：版本标记 → `20261218i (sigsys-chain; camtx-bp)`。
+
+下次复测看：
+- 有没有 `[CAMTX] probe#...`：没有 = BpBinder 钩子也没命中（那就得换 `talkWithDriver` 或从
+  `/proc/self/maps` 直接定位 `libcamera_client` 内 `transact` 调用点）；有 = 看 `tok=` 真实文本
+  是否含 `ICamera`（若不含，说明 token 形态与预期不同）；
+- `[CAMTX] ... ICamera*` 的 `code= ret= ex= svc= r0..r2`：定位返回 -1 的那次事务。

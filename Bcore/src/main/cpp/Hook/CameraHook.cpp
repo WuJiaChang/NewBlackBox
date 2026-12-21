@@ -316,21 +316,24 @@ static void hook_cxx_symbol(void *lib, const char *sym, const char *label) {
     cam_note_any(buf);
 }
 
-// ---------------------------------------------------------------- 20261218h: binder 事务窥探
-// native_setup 返回 -1（serviceSpecificErrorCode == -1），按 AOSP 只可能来自
-// Camera::getCameraInfo 或 sendCommand 透传的 binder Status。libcamera_client 的 C++
-// 符号在 API 37 上按已知 mangled 名都 dlsym 不到，改从 libbinder 的
-// IPCThreadState::transact 下手：只记录 interface token 含 "ICamera" 的事务，
-// 打印方法 code、前三个 int 参数、transport 返回值以及 reply 开头 Status
-// （exceptionCode + serviceSpecificErrorCode）。日志前缀 [CAMTX]。
+// ---------------------------------------------------------------- 20261218i: binder 事务窥探
+// 上一版只钩了 IPCThreadState::transact，结果 0 命中（连 Camera2 的 Java 侧事务都没抓到），
+// 说明该入口在 API 37 上要么被 LTO 内联、要么不是实际调用点。本版同时钩
+// BpBinder::transact（所有 C++/NDK/Java 代理事务的必经虚函数），并加 probe：
+// 前 6 条非相机事务无论 token 是什么都记一行，证明钩子确实在跑、顺便暴露真实 token 文本。
+// 日志前缀 [CAMTX]。
 typedef int32_t (*IpcTransactFn)(void *, int32_t, uint32_t, const void *, void *, uint32_t);
+typedef int32_t (*BpTransactFn)(void *, uint32_t, const void *, void *, uint32_t);
 static IpcTransactFn g_orig_transact = nullptr;
+static BpTransactFn g_orig_bp_transact = nullptr;
 static const uint8_t *(*g_parcel_data)(const void *) = nullptr;
 static size_t (*g_parcel_pos)(const void *) = nullptr;
 static size_t (*g_parcel_size)(const void *) = nullptr;
 static void (*g_parcel_setpos)(const void *, size_t) = nullptr;
-static thread_local int g_tx_in = 0;
+static thread_local int g_tx_lock = 0;
 static int g_cam_tx_logs = 0;
+static int g_tx_total = 0;
+static int g_tx_probes = 0;
 
 static int32_t tx_read_i32(const uint8_t *raw, size_t sz, size_t off) {
     if (raw == nullptr || off + 4 > sz) return 0;
@@ -339,92 +342,135 @@ static int32_t tx_read_i32(const uint8_t *raw, size_t sz, size_t off) {
     return v;
 }
 
-static int32_t my_ipc_transact(void *self, int32_t handle, uint32_t code,
-                               const void *data, void *reply, uint32_t flags) {
-    bool cam = false;
-    char token[72];
+// 扫 Parcel 原始数据里的 UTF-16 interface token。注意 Android 17 的 Parcel 缓冲区
+// 开头多了一个 int32 头（=dataSize），所以 base 从 0 试到 8。
+static void tx_scan(const void *data, char *token, int cap, size_t *argOffOut) {
     token[0] = 0;
-    size_t argOff = 0;
-    if (!g_tx_in && g_parcel_data && g_parcel_pos && g_parcel_size && g_parcel_setpos
-        && data != nullptr) {
+    *argOffOut = 0;
+    if (g_parcel_data == nullptr || g_parcel_pos == nullptr || g_parcel_size == nullptr
+        || g_parcel_setpos == nullptr || data == nullptr) {
+        return;
+    }
+    size_t save = g_parcel_pos(data);
+    g_parcel_setpos(data, 0);
+    const uint8_t *raw = g_parcel_data(data);
+    size_t sz = g_parcel_size(data);
+    if (raw != nullptr) {
+        for (int base = 0; base <= 8; base += 4) {
+            if ((size_t) base + 4 > sz) break;
+            int32_t len = tx_read_i32(raw, sz, (size_t) base);
+            if (len < 4 || len > 96) continue;
+            if ((size_t) base + 4 + (size_t) len * 2 > sz) continue;
+            const uint8_t *p = raw + base + 4;
+            if (p[0] != 'a' || p[1] != 0) continue;
+            int j = 0;
+            bool ok = true;
+            for (int i = 0; i < len; i++) {
+                uint16_t c = (uint16_t) (p[i * 2] | (p[i * 2 + 1] << 8));
+                if (c < 32 || c > 126) { ok = false; break; }
+                if (j < cap - 1) token[j++] = (char) c;
+            }
+            if (!ok) continue;
+            token[j] = 0;
+            *argOffOut = (size_t) base + 4 + (((size_t) len * 2 + 3) & ~(size_t) 3);
+            break;
+        }
+    }
+    g_parcel_setpos(data, save);
+}
+
+// g_tx_lock 仍为 1（防止 cam_note_any 内部再触发 binder 递归）。
+static void tx_after(int handle, uint32_t code, const void *data, void *reply,
+                     size_t argOff, const char *token, int32_t ret) {
+    bool cam = token[0] != 0 && strstr(token, "ICamera") != nullptr;
+    int total = __sync_add_and_fetch(&g_tx_total, 1);
+    if (!cam) {
+        int n = __sync_fetch_and_add(&g_tx_probes, 1);
+        if (n < 6) {
+            char pbuf[240];
+            snprintf(pbuf, sizeof(pbuf), "[CAMTX] probe#%d/%d h=%d code=%u ret=%d tok=%.48s",
+                     n, total, handle, (unsigned) code, (int) ret,
+                     token[0] != 0 ? token : "-");
+            cam_note_any(pbuf);
+        }
+        return;
+    }
+    if (g_cam_tx_logs >= 240) return;
+    g_cam_tx_logs++;
+    int a0 = 0, a1 = 0, a2 = 0;
+    if (g_parcel_data && g_parcel_pos && g_parcel_size && g_parcel_setpos
+        && data != nullptr && argOff > 0) {
         size_t save = g_parcel_pos(data);
         g_parcel_setpos(data, 0);
         const uint8_t *raw = g_parcel_data(data);
         size_t sz = g_parcel_size(data);
-        if (raw != nullptr) {
-            for (int base = 0; base <= 4; base += 4) {
-                if ((size_t) base + 8 > sz) break;
-                int32_t len = tx_read_i32(raw, sz, (size_t) base);
-                if (len < 4 || len > 60) continue;
-                const uint8_t *p = raw + base + 4;
-                if ((size_t) base + 4 + (size_t) len * 2 > sz) continue;
-                if (p[0] != 'a' || p[1] != 0 || p[2] != 'n' || p[3] != 0) continue;
-                int j = 0;
-                bool ok = true;
-                for (int i = 0; i < len; i++) {
-                    uint16_t c = (uint16_t) (p[i * 2] | (p[i * 2 + 1] << 8));
-                    if (c < 32 || c > 126) { ok = false; break; }
-                    if (j < 68) token[j++] = (char) c;
-                }
-                if (!ok) continue;
-                token[j] = 0;
-                argOff = (size_t) base + 4 + (((size_t) len * 2 + 3) & ~(size_t) 3);
-                break;
-            }
-            if (token[0] != 0 && strstr(token, "ICamera") != nullptr) cam = true;
-        }
+        a0 = tx_read_i32(raw, sz, argOff);
+        a1 = tx_read_i32(raw, sz, argOff + 4);
+        a2 = tx_read_i32(raw, sz, argOff + 8);
         g_parcel_setpos(data, save);
     }
-    int32_t ret = g_orig_transact != nullptr
-                  ? g_orig_transact(self, handle, code, data, reply, flags)
-                  : -999;
-    if (cam && !g_tx_in && g_cam_tx_logs < 240) {
-        g_tx_in = 1;
-        g_cam_tx_logs++;
-        int a0 = 0, a1 = 0, a2 = 0;
-        if (g_parcel_data && g_parcel_pos && g_parcel_size && g_parcel_setpos
-            && data != nullptr && argOff > 0) {
-            size_t save = g_parcel_pos(data);
-            g_parcel_setpos(data, 0);
-            const uint8_t *raw = g_parcel_data(data);
-            size_t sz = g_parcel_size(data);
-            a0 = tx_read_i32(raw, sz, argOff);
-            a1 = tx_read_i32(raw, sz, argOff + 4);
-            a2 = tx_read_i32(raw, sz, argOff + 8);
-            g_parcel_setpos(data, save);
+    int ex = 999, svc = -999, r0 = 0, r1 = 0, r2 = 0;
+    if (reply != nullptr && g_parcel_data && g_parcel_pos && g_parcel_size
+        && g_parcel_setpos) {
+        size_t save = g_parcel_pos(reply);
+        g_parcel_setpos(reply, 0);
+        const uint8_t *rb = g_parcel_data(reply);
+        size_t sz = g_parcel_size(reply);
+        r0 = tx_read_i32(rb, sz, 0);
+        r1 = tx_read_i32(rb, sz, 4);
+        r2 = tx_read_i32(rb, sz, 8);
+        // Status::writeToParcel: int32 exception; 若非 0 则 String16 msg + trace，
+        // EX_SERVICE_SPECIFIC(-8) 时再跟 int32 serviceSpecificErrorCode。
+        ex = r0;
+        if (ex == -8) {
+            size_t off = 4;
+            int32_t slen = tx_read_i32(rb, sz, off);
+            off += 4;
+            if (slen > 0 && slen < 4096) off += (((size_t) slen * 2 + 3) & ~(size_t) 3);
+            int32_t hdr = tx_read_i32(rb, sz, off);
+            off += 4;
+            if (hdr > 0 && hdr < 4096) off += (size_t) hdr;
+            svc = tx_read_i32(rb, sz, off);
         }
-        int ex = 999, svc = -999, r0 = 0, r1 = 0, r2 = 0;
-        if (reply != nullptr && g_parcel_data && g_parcel_pos && g_parcel_size
-            && g_parcel_setpos) {
-            size_t save = g_parcel_pos(reply);
-            g_parcel_setpos(reply, 0);
-            const uint8_t *rb = g_parcel_data(reply);
-            size_t sz = g_parcel_size(reply);
-            r0 = tx_read_i32(rb, sz, 0);
-            r1 = tx_read_i32(rb, sz, 4);
-            r2 = tx_read_i32(rb, sz, 8);
-            // Status::writeToParcel: int32 exception; 若非 0 则 String16 msg + int32 traceHdr；
-            // EX_SERVICE_SPECIFIC(-8) 时再跟 int32 serviceSpecificErrorCode。
-            ex = r0;
-            if (ex == -8) {
-                size_t off = 4;
-                int32_t slen = tx_read_i32(rb, sz, off);
-                off += 4;
-                if (slen > 0 && slen < 4096) off += (((size_t) slen * 2 + 3) & ~(size_t) 3);
-                int32_t hdr = tx_read_i32(rb, sz, off);
-                off += 4;
-                if (hdr > 0 && hdr < 4096) off += (size_t) hdr;
-                svc = tx_read_i32(rb, sz, off);
-            }
-            g_parcel_setpos(reply, save);
-        }
-        char buf[360];
-        snprintf(buf, sizeof(buf),
-                 "[CAMTX] %.56s code=%u ret=%d a0=%d a1=%d a2=%d ex=%d svc=%d r0=%d r1=%d r2=%d",
-                 token, (unsigned) code, (int) ret, a0, a1, a2, ex, svc, r0, r1, r2);
-        cam_note_any(buf);
-        g_tx_in = 0;
+        g_parcel_setpos(reply, save);
     }
+    char buf[380];
+    snprintf(buf, sizeof(buf),
+             "[CAMTX] %.52s h=%d code=%u ret=%d a0=%d a1=%d a2=%d ex=%d svc=%d r0=%d r1=%d r2=%d",
+             token, handle, (unsigned) code, (int) ret, a0, a1, a2, ex, svc, r0, r1, r2);
+    cam_note_any(buf);
+}
+
+static int32_t my_ipc_transact(void *self, int32_t handle, uint32_t code,
+                               const void *data, void *reply, uint32_t flags) {
+    if (g_orig_transact == nullptr) return -999;
+    if (g_tx_lock != 0) {
+        return g_orig_transact(self, handle, code, data, reply, flags);
+    }
+    g_tx_lock = 1;
+    char token[120];
+    size_t argOff = 0;
+    tx_scan(data, token, (int) sizeof(token), &argOff);
+    int32_t ret = g_orig_transact(self, handle, code, data, reply, flags);
+    tx_after(handle, code, data, reply, argOff, token, ret);
+    g_tx_lock = 0;
+    return ret;
+}
+
+// BpBinder 的 handle 不在入参里，统一记 -1；靠 token + code 区分。
+static int32_t my_bp_transact(void *self, uint32_t code, const void *data,
+                              void *reply, uint32_t flags) {
+    if (g_orig_bp_transact == nullptr) return -999;
+    if (g_tx_lock != 0) {
+        return g_orig_bp_transact(self, code, data, reply, flags);
+    }
+    g_tx_lock = 1;
+    char token[120];
+    size_t argOff = 0;
+    tx_scan(data, token, (int) sizeof(token), &argOff);
+    int32_t ret = g_orig_bp_transact(self, code, data, reply, flags);
+    tx_after(-1, code, data, reply, argOff, token, ret);
+    g_tx_lock = 0;
     return ret;
 }
 
@@ -443,24 +489,26 @@ static void init_cam_tx_spy() {
     g_parcel_setpos = (void (*)(const void *, size_t)) xdl_sym(
             bl, "_ZNK7android6Parcel15setDataPositionEm", nullptr);
     void *tr = xdl_sym(bl, "_ZN7android14IPCThreadState8transactEijRKNS_6ParcelEPS1_j", nullptr);
-    char buf[260];
-    if (tr == nullptr) {
-        snprintf(buf, sizeof(buf),
-                 "[CAMTX] transact sym NOTFOUND parcel(data=%d pos=%d size=%d setpos=%d)",
-                 g_parcel_data != nullptr, g_parcel_pos != nullptr,
-                 g_parcel_size != nullptr, g_parcel_setpos != nullptr);
-        cam_note_any(buf);
-    } else if (g_parcel_data == nullptr || g_parcel_pos == nullptr
-               || g_parcel_size == nullptr || g_parcel_setpos == nullptr) {
+    void *bp = xdl_sym(bl, "_ZN7android8BpBinder8transactEjRKNS_6ParcelEPS1_j", nullptr);
+    char buf[300];
+    if (g_parcel_data == nullptr || g_parcel_pos == nullptr
+        || g_parcel_size == nullptr || g_parcel_setpos == nullptr) {
         snprintf(buf, sizeof(buf),
                  "[CAMTX] parcel sym missing data=%d pos=%d size=%d setpos=%d",
                  g_parcel_data != nullptr, g_parcel_pos != nullptr,
                  g_parcel_size != nullptr, g_parcel_setpos != nullptr);
         cam_note_any(buf);
     } else {
-        int r = DobbyHook(tr, (void *) my_ipc_transact, (void **) &g_orig_transact);
-        snprintf(buf, sizeof(buf), "[CAMTX] hook IPCThreadState::transact -> %s addr=%p orig=%p",
-                 r == 0 ? "ok" : "FAIL", tr, (void *) g_orig_transact);
+        int r1 = -1, r2 = -1;
+        if (tr != nullptr) {
+            r1 = DobbyHook(tr, (void *) my_ipc_transact, (void **) &g_orig_transact);
+        }
+        if (bp != nullptr) {
+            r2 = DobbyHook(bp, (void *) my_bp_transact, (void **) &g_orig_bp_transact);
+        }
+        snprintf(buf, sizeof(buf),
+                 "[CAMTX] hooks ipc=%d(addr=%p) bp=%d(addr=%p) orig=%p/%p",
+                 r1, tr, r2, bp, (void *) g_orig_transact, (void *) g_orig_bp_transact);
         cam_note_any(buf);
     }
     xdl_close(bl);
