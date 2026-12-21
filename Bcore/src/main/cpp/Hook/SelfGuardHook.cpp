@@ -783,6 +783,7 @@ static void install_self_guard_hooks() {
     if (g_log_path[0] && g_raw_log_fd < 0) {
         g_raw_log_fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     }
+    sg_log("[NATIVE] [BOOT] rawlog fd=%d errno=%d path=%s", g_raw_log_fd, errno, g_log_path);
     install_signal_fallback();
     install_seccomp_guard();
     g_sig_guard_ready = true;
@@ -793,11 +794,13 @@ static void install_self_guard_hooks() {
             pthread_detach(th);
         }
         pthread_t hb;
-        if (orig_pthread_create(&hb, nullptr, sg_heartbeat, nullptr) == 0) {
+        int hbr = orig_pthread_create(&hb, nullptr, sg_heartbeat, nullptr);
+        if (hbr == 0) {
             pthread_detach(hb);
         }
+        sg_log("[NATIVE] [BOOT] watchdog+heartbeat threads started hb=%d", hbr);
     }
-    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218m (sigsys-chain + exit-probe)");
+    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218n (sigsys-chain + natlog-fix)");
     LOGW("SelfGuard hooks installed");
 }
 

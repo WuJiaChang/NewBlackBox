@@ -56,6 +56,29 @@ public final class CrashFileReporter {
     private CrashFileReporter() {
     }
 
+    /**
+     * 20261218n: SelfGuard 的 native_log.txt 统一放应用内部私有目录。
+     * 之前用 context.getExternalFilesDir(null)（/storage/emulated/0/Android/data/...），
+     * 多轮 trace 里 [NLOG] 镜像与 replay 一直是 0 行 —— 要么 native open 失败，
+     * 要么 Java 侧看不到同一文件。内部目录 /data/user/0/... 必然同 uid 可读写。
+     */
+    private static java.io.File nativeLogFile(Context context) {
+        try {
+            if (context != null) {
+                java.io.File base = context.getFilesDir();
+                if (base != null) {
+                    java.io.File dir = new java.io.File(base, "logs");
+                    //noinspection ResultOfMethodCallIgnored
+                    dir.mkdirs();
+                    return new java.io.File(dir, "native_log.txt");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return new java.io.File(new java.io.File(Environment.getExternalStorageDirectory(),
+                "Android/data/top.niunaijun.blackbox/files/logs"), "native_log.txt");
+    }
+
     /** 尽早调用（handleBindApplication 入口）。可重复调用，仅首次生效。 */
     public static void install(Context context) {
         synchronized (sLock) {
@@ -69,40 +92,28 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] CrashFileReporter installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261218m (sigsys-chain; exit-probe)");
+        write(ts() + " [VER] perm-loc-fix=20261218n (sigsys-chain; natlog-fix)");
         flushPre();
         // SelfGuard：拦截加固壳自杀（爱加密 drisk 等 kill(self) 行为）+ 检测线程识别
+        java.io.File natLog = nativeLogFile(context);
         try {
-            java.io.File base = context != null ? context.getExternalFilesDir(null) : null;
-            java.io.File logFile = null;
-            if (base != null) {
-                java.io.File dir = new java.io.File(base, "logs");
-                //noinspection ResultOfMethodCallIgnored
-                dir.mkdirs();
-                logFile = new java.io.File(dir, "native_log.txt");
-            }
-            top.niunaijun.blackbox.core.NativeCore.installSelfGuard(
-                    logFile != null ? logFile.getAbsolutePath() : null);
+            top.niunaijun.blackbox.core.NativeCore.installSelfGuard(natLog.getAbsolutePath());
         } catch (Throwable t) {
             Slog.w(TAG, "installSelfGuard failed: " + t);
         }
+        write(ts() + " [NLOG] native_log=" + natLog.getAbsolutePath()
+                + " parentExists=" + natLog.getParentFile().exists()
+                + " canWrite=" + natLog.getParentFile().canWrite()
+                + " exists=" + natLog.exists() + " len=" + natLog.length());
         try {
-            java.io.File base = context != null ? context.getExternalFilesDir(null) : null;
-            if (base == null) {
-                base = new java.io.File(Environment.getExternalStorageDirectory(),
-                        "Android/data/top.niunaijun.blackbox/files");
-            }
-            replayNativeCrash(new java.io.File(new java.io.File(base, "logs"), "native_log.txt"));
-        } catch (Throwable ignored) {
+            replayNativeCrash(natLog);
+        } catch (Throwable t) {
+            write(ts() + " [NLOG] replay err " + t);
         }
         try {
-            java.io.File base = context != null ? context.getExternalFilesDir(null) : null;
-            if (base == null) {
-                base = new java.io.File(Environment.getExternalStorageDirectory(),
-                        "Android/data/top.niunaijun.blackbox/files");
-            }
-            startNativeLogMirror(new java.io.File(new java.io.File(base, "logs"), "native_log.txt"));
-        } catch (Throwable ignored) {
+            startNativeLogMirror(natLog);
+        } catch (Throwable t) {
+            write(ts() + " [NLOG] mirror start err " + t);
         }
         try {
             startMainHangWatchdog();
@@ -147,14 +158,16 @@ public final class CrashFileReporter {
             for (int i = fromIdx; i < lines.length; i++) {
                 String l = lines[i];
                 if (l.contains("[SIGNAL]") || l.contains("[SELF-KILL]")
-                        || l.contains("[SIGNAL-SYSCALL]")) {
+                        || l.contains("[SIGNAL-SYSCALL]") || l.contains("[SELF-KILL-SYSCALL]")
+                        || l.contains("[SYSCALL]") || l.contains("[EXITGRP")
+                        || l.contains("[SIGACT-SEC]") || l.contains("[SIGSYS]")) {
                     keep.add(l);
                 }
             }
             if (!keep.isEmpty()) {
                 write(ts() + " [NLOG] prev-run native crash lines from " + f.getAbsolutePath()
                         + " count=" + keep.size());
-                int start = Math.max(0, keep.size() - 30);
+                int start = Math.max(0, keep.size() - 60);
                 for (int i = start; i < keep.size(); i++) {
                     write(ts() + " [NLOG] " + keep.get(i));
                 }
@@ -177,7 +190,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] server-trace installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261218m (sigsys-chain; exit-probe)");
+        write(ts() + " [VER] perm-loc-fix=20261218n (sigsys-chain; natlog-fix)");
         flushPre();
     }
 
@@ -381,18 +394,31 @@ public final class CrashFileReporter {
         }
         sNatMirrorStarted = true;
         final long[] pos = {f.exists() ? f.length() : 0};
+        write(ts() + " [NLOG] mirror start path=" + f.getAbsolutePath()
+                + " exists=" + f.exists() + " len=" + pos[0]);
         Thread t = new Thread(() -> {
             int total = 0;
+            int it = 0;
+            int errs = 0;
             while (total < 400) {
                 try {
                     Thread.sleep(150);
                 } catch (InterruptedException ignored) {
                 }
+                it++;
                 try {
                     if (!f.exists()) {
+                        if (it == 1 || it == 7 || it == 30) {
+                            write(ts() + " [NLOG] mirror it=" + it + " missing path="
+                                    + f.getAbsolutePath());
+                        }
                         continue;
                     }
                     long len = f.length();
+                    if (it == 1 || it == 7 || it == 30) {
+                        write(ts() + " [NLOG] mirror it=" + it + " len=" + len
+                                + " pos=" + pos[0]);
+                    }
                     if (len < pos[0]) {
                         pos[0] = 0;
                     }
@@ -431,7 +457,11 @@ public final class CrashFileReporter {
                     } finally {
                         raf.close();
                     }
-                } catch (Throwable ignored) {
+                } catch (Throwable e) {
+                    if (errs < 3) {
+                        errs++;
+                        write(ts() + " [NLOG] mirror err " + e);
+                    }
                 }
             }
         }, "bb-natlog-tail");
@@ -490,14 +520,14 @@ public final class CrashFileReporter {
                     if (now - since >= 3000 && (lastNote == 0 || now - lastNote >= 1000)) {
                         lastNote = now;
                         StringBuilder sb = new StringBuilder();
-                        for (int i = 0; i < st.length && i < 8 && sb.length() < 320; i++) {
+                        for (int i = 0; i < st.length && i < 24 && sb.length() < 1400; i++) {
                             if (i > 0) sb.append(" <- ");
                             sb.append(st[i].getClassName()).append('#')
                                     .append(st[i].getMethodName()).append(':')
                                     .append(st[i].getLineNumber());
                         }
                         write(ts() + " [HANG] +" + (now - start) + "ms held=" + (now - since)
-                                + "ms top=" + top + " | " + sb);
+                                + "ms state=" + main.getState() + " top=" + top + " | " + sb);
                         notes++;
                     }
                 } catch (Throwable ignored) {

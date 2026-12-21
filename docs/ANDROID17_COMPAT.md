@@ -893,3 +893,58 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 - `[HANG]` 是否出现、`held` 多少：若 main 在 `NativeToolH#ncrs` 卡 ≥3s 后进程消失，基本坐实 ANR/风控；
 - `[BOOT] libc hooks ...` 里各钩子是否 ok（尤其 exit/_exit/_Exit/syscall）；
 - 有没有 `[NLOG] [SELF-KILL]`/`[SYSCALL]`/`[EXIT`：有 → 直接拿到自杀调用栈；没有且心跳停 → 外部 SIGKILL。
+
+## 第二十三层（2026-12-21 17:01 trace 14372，build 20261218m 复测）
+
+- 本次宿主进程 pid=14372 uid=10240，外层 App 为 com.iwhalecloud.nmc.oms，活体 SDK 仍以
+  `com.mobile.zcfwnew` 的 `CmftLiveLoadingActivity/CmftLiveMainActivity` 运行在宿主体内。
+- **钩子安装确认**：`[BOOT] libc hooks kill=0 tgkill=0 abort=0 exit=0 _exit=0 _Exit=0 syscall=0`
+  （0=成功），`[BOOT] seccomp-v7 installed ok insns=66`。无 `[SIGNAL]`/`[SELF-KILL]`/`[SYSCALL]`/
+  `[SHUTDOWN]`；`[SIGACT-BLOCK]` 5 条全是 Bugly 的普通信号 handler，`[SIGNAL-REARM] why=watchdog
+  sig=5 old=libBugly_Native.so+0x860c` 为预期重挂。
+- **`[HANG]` 首次抓到主线程卡死（13 条）**：主线程在 `ReentrantLock.lock()` 上 `Unsafe.park`，
+  与 ACT 生命周期严格吻合：
+  - LoadingActivity create 17:01:38.980 → resume 17:01:49.431：主线程被卡 10.0s（held=10017ms）；
+  - CmftLiveMainActivity create 17:01:50.017 → resume 17:01:55.255：卡 5.0s（held=5005ms）；
+  - MainActivity resume → onStop/finish 17:02:00.647：卡 4.0s（held=4003ms）。
+  旧实现只打印前 8 帧（320 字符），恰好全是 JDK 帧（Unsafe.park <- LockSupport <- AQS <- ReentrantLock），
+  看不到真正调用 `lock()` 的业务/框架帧。
+- **死亡时刻（17:02:08.9）无任何直接证据**：
+  - 活体流程照旧：17:01:55.332 `setup17 id=1 ret=-1` → `CaptureErrorQuit`；
+    17:02:00.650 `NCall#IV` 在 onStop 覆盖为 `EnvUnsafeQuit`，Activity 正常 destroy，
+    17:01:55.840 回到 OMS HomeActivity；
+  - 之后约 13s，主线程已空闲（[HANG] 无新记录），后台线程仍在 NET/LOC/PERM 轮询，17:02:08.918 日志戛然而止；
+    server trace 12915 的 LOC 投递停在 17:02:07.989，新 server 进程 16169 于 17:02:17.548 启动（约 8.6s 后重拉）。
+  - 关键缺陷：**`[NLOG]` 镜像与 replay 在 trace 里始终是 0 行**。也就是说 SelfGuard 写到
+    `native_log.txt` 的 `[SIGNAL]`/`[SYSCALL]`/`[SELF-KILL-SYSCALL]`/`[ALIVE]` 全都没进过 trace：
+    要么 native `open()` 外部目录失败，要么 Java 侧读不到同一文件。上一轮/本轮两次“静默死亡”究竟是不是
+    我们自己的致命信号处理器接住后 `exit_group(128+sig)`，目前无法区分。
+- 另：Camera1 `setup17` 仍全部 `ret=-1`（attrRaw 108 字节格式与上轮一致，host 包名+uid=10240）；
+  `#late` 自测 Camera2 `openCamera id=0` 成功。
+
+本次修改（build `20261218n`，纯诊断）：
+1. `CrashFileReporter.java`：
+   - `native_log.txt` 改到应用**内部私有目录** `context.getFilesDir()/logs/native_log.txt`
+     （新增 `nativeLogFile(context)`，外部目录仅兜底），避开外部存储/FUSE 的不确定性；
+   - 安装时把 native_log 路径、父目录存在性/可写性、文件长度写进 trace：
+     `[NLOG] native_log=... parentExists=.. canWrite=.. exists=.. len=..`；
+   - 镜像线程自诊断：启动时 `[NLOG] mirror start path=.. exists=.. len=..`，第 1/7/30 次轮询写
+     `[NLOG] mirror it=.. len=.. pos=..` 或 `missing`，异常写 `[NLOG] mirror err ..`（上限 3 条）；
+   - `replayNativeCrash` 过滤扩充 `[SELF-KILL-SYSCALL]`、`[SYSCALL]`、`[EXITGRP`、`[SIGACT-SEC]`、
+     `[SIGSYS]`，回放上限 30 → 60 行；
+   - `[HANG]` 栈从 8 帧/320 字符扩到 **24 帧/1400 字符**，并记录主线程 `state=`。
+2. `SelfGuardHook.cpp`：
+   - 安装时记录 `[BOOT] rawlog fd=%d errno=%d path=%s`（确认 native open 到底成没成）；
+   - 记录 `[BOOT] watchdog+heartbeat threads started hb=%d`；
+   - 版本 → `20261218n (sigsys-chain + natlog-fix)`。
+3. `AppInstrumentation.java`：jklive 主线程快速采样窗口 15s → **30s**，采样上限 260 → 420
+   （本轮死亡发生在 MainActivity create 后 18.9s，正好落在旧窗口外）。
+4. `CrashFileReporter.java` 版本标记 → `20261218n (sigsys-chain; natlog-fix)`。
+
+下次复测看：
+- `[NLOG] native_log=...` / `mirror start ...` / `[BOOT] rawlog fd=..`：若 fd=-1 或 canWrite=false，
+  说明路径/权限问题坐实；若正常但仍无 `[NLOG] [ALIVE]`，看 `mirror it=.. len=.. pos=..` 卡在哪；
+- 一旦 `[ALIVE]` 进 trace：最后一条 tick 就是死亡秒；若死亡前有 `[SIGNAL]`/`[SYSCALL]`/
+  `[SELF-KILL-SYSCALL]`（本轮已扩 replay），直接拿到自杀方式与 caller；
+- 若只有 `[ALIVE]` 断掉、无任何退出日志 → 外部 SIGKILL（系统/别的进程）或 inline svc `exit_group`；
+- `[HANG]` 24 帧栈会暴露 `ReentrantLock.lock()` 的调用者（哪个 SDK/框架帧把主线程卡 4~10s）。

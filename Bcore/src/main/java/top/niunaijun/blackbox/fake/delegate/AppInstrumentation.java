@@ -499,7 +499,7 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
      * MainActivity create（21.686s）把 deadline 推到 36.686s，覆盖 resume→finish。
      */
     private static void startJkliveFastSampler() {
-        sFastSamplerDeadline = android.os.SystemClock.elapsedRealtime() + 15000;
+        sFastSamplerDeadline = android.os.SystemClock.elapsedRealtime() + 30000;
         if (sFastSamplerStarted) {
             return;
         }
@@ -509,7 +509,7 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
             String last = "";
             try {
                 Thread main = android.os.Looper.getMainLooper().getThread();
-                while (sFastSamplerNotes < 260) {
+                while (sFastSamplerNotes < 420) {
                     Thread.sleep(2);
                     if (android.os.SystemClock.elapsedRealtime() > sFastSamplerDeadline) {
                         break;
