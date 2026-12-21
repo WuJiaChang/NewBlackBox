@@ -225,7 +225,8 @@ static int my_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 // 信号兜底：冷门自杀信号 {STKFLT,XCPU,XFSZ,VTALRM,PROF,IO,PWR,TRAP} 记录后吞掉；
 // 真崩溃信号 {SEGV,ABRT,BUS,ILL,FPE} 记录后重抛；USR1/USR2 等不动（SDK 线程唤醒依赖）
 static void sg_signal_handler(int sig, siginfo_t *info, void *ucontext) {
-    bool fatal = (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS || sig == SIGILL || sig == SIGFPE);
+    bool fatal = (sig == SIGSEGV || sig == SIGABRT || sig == SIGBUS || sig == SIGILL
+                  || sig == SIGFPE || sig == SIGTERM);
     void *pc = nullptr;
     void *lr = nullptr;
     void *sp = nullptr;
@@ -282,12 +283,12 @@ static void sg_signal_handler(int sig, siginfo_t *info, void *ucontext) {
                    pmod[0] ? pmod : "?", lmod[0] ? lmod : "?");
     }
     if (fatal) {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = SIG_DFL;
-        sigaction(sig, &sa, nullptr);
-        raise(sig);
-        return;
+        // 20261218g: seccomp 已在内核层锁住致命信号的 rt_sigaction，进程内无法恢复 SIG_DFL。
+        // 直接 exit_group(128+sig) 结束，避免 raise 回到本处理器无限循环。
+        syscall(__NR_exit_group, 128 + sig);
+        for (;;) {
+            pause();
+        }
     }
     // 吞掉，进程继续
 }
@@ -309,6 +310,8 @@ static void install_signal_fallback() {
     sigaction(SIGPROF, &sa, nullptr);
     sigaction(SIGIO, &sa, nullptr);
     sigaction(SIGPWR, &sa, nullptr);
+    // 20261218g: 外部 SIGTERM（系统/别的进程）默认动作静默退出；装上处理器留 [SIGNAL] 再退
+    sigaction(SIGTERM, &sa, nullptr);
     // 真崩溃信号：记录后重抛
     sigaction(SIGSEGV, &sa, nullptr);
     sigaction(SIGABRT, &sa, nullptr);
@@ -402,6 +405,28 @@ static void *sg_signal_watchdog(void *arg) {
     return nullptr;
 }
 
+// 20261218g: 每秒一行 [ALIVE] 直接落 native_log，精确标出进程死亡时刻（不受事件上限影响）
+static void *sg_heartbeat(void *arg) {
+    (void) arg;
+    int fd = -1;
+    for (int tick = 1; tick <= 180; tick++) {
+        struct timespec ts = {1, 0};
+        nanosleep(&ts, nullptr);
+        if (fd < 0 && g_log_path[0]) {
+            fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        }
+        if (fd >= 0) {
+            char b[64];
+            int n = snprintf(b, sizeof(b), "[ALIVE] pid=%d tick=%d\n", (int) getpid(), tick);
+            if (n > 0) {
+                ssize_t ignored = write(fd, b, (size_t) n);
+                (void) ignored;
+            }
+        }
+    }
+    return nullptr;
+}
+
 // ---------------------------------------------------------------- seccomp 守护
 // 壳（爱加密 libexec.so）用裸 svc 指令发 SIGKILL 自杀，绕过 libc 层 hook 且 SIGKILL
 // 不可捕获。seccomp-BPF 在内核层拦截"杀自己"的 kill/tgkill syscall → SIGSYS 陷阱，
@@ -426,10 +451,12 @@ static void *sg_signal_watchdog(void *arg) {
 #define SG_NR_KILL   129
 #define SG_NR_TKILL  130
 #define SG_NR_TGKILL 131
+#define SG_NR_RT_SIGACTION 134
 #else
 #define SG_NR_KILL   37
 #define SG_NR_TKILL  238
 #define SG_NR_TGKILL 268
+#define SG_NR_RT_SIGACTION 174
 #endif
 
 static void sg_syscall_handler(int sig, siginfo_t *info, void *ucontext) {
@@ -441,6 +468,44 @@ static void sg_syscall_handler(int sig, siginfo_t *info, void *ucontext) {
     unsigned long *regs = &uc->uc_mcontext.arm_r0;
     unsigned long pc = uc->uc_mcontext.arm_pc;
 #endif
+    int sc_nr = info != nullptr ? info->si_syscall : -1;
+    if (sc_nr == SG_NR_RT_SIGACTION) {
+        // 20261218g: 内核层锁死致命信号的 rt_sigaction。壳若绕过 libc 符号钩子直接发
+        // rt_sigaction syscall 换处理器，在这里拦下并伪装成功，保证我们的处理器不被换走；
+        // 同时把替换者记录为 [SIGACT-SEC]。我们自己的查询（oldact 非空）填回"是本组处理器"。
+        long sgn = (long) regs[0];
+        void *act = (void *) regs[1];
+        void *oldact = (void *) regs[2];
+        if (act != nullptr) { // act==NULL 只是查询当前处理器（看门狗自己），不刷日志
+            void *newh = *(void **) act; // kernel sigaction 首字段为 handler
+            sg_log_raw("[SIGACT-SEC] sig=%ld new=%p oldp=%p tid=%d caller_pc=%p",
+                       sgn, newh, oldact, (int) syscall(__NR_gettid), (void *) (uintptr_t) pc);
+        }
+        if (oldact != nullptr) {
+#if defined(__aarch64__)
+            memset(oldact, 0, 32);
+            *(void **) oldact = (sgn == SIGSYS) ? (void *) sg_syscall_handler
+                                                : (void *) sg_signal_handler;
+            *(uint64_t *) ((char *) oldact + 8) = 0x4u; // SA_SIGINFO
+#else
+            memset(oldact, 0, 20);
+            *(void **) oldact = (sgn == SIGSYS) ? (void *) sg_syscall_handler
+                                                : (void *) sg_signal_handler;
+            *(uint32_t *) ((char *) oldact + 4) = 0x4u;
+#endif
+        }
+        regs[0] = 0; // 伪装成功
+#if defined(__aarch64__)
+        if (((*(uint32_t *) pc) & 0xFFE0001Fu) == 0xD4000001u) {
+            uc->uc_mcontext.pc = pc + 4;
+        }
+#else
+        if (((*(uint32_t *) pc) & 0xFF000000u) == 0xEF000000u) {
+            uc->uc_mcontext.arm_pc = pc + 4;
+        }
+#endif
+        return;
+    }
     sg_log_raw("[SELF-KILL-SYSCALL] nr=%d args=(%ld,%ld,%ld) swallowed",
                info != nullptr ? info->si_syscall : -1,
                (long) regs[0], (long) regs[1], (long) regs[2]);
@@ -496,7 +561,7 @@ static void install_seccomp_guard() {
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_KILL, 3, 0),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_TKILL, 19, 0),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_TGKILL, 32, 0),
-            BPF_STMT(BPF_JMP | BPF_JA, 45),
+            BPF_STMT(BPF_JMP | BPF_JA, 47), // -> 尾部 rt_sigaction 检查块
             // kill: sig danger check
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 24),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9, 10, 0),
@@ -548,8 +613,22 @@ static void install_seccomp_guard() {
             // tgkill target: tgid == self
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, pid, 1, 0),
+            BPF_STMT(BPF_RET | BPF_K, 0x7fff0000u), // ALLOW (idx 52)
+            BPF_STMT(BPF_RET | BPF_K, 0x30000u),    // TRAP  (idx 53)
+            // 20261218g: rt_sigaction(nr=134/174) 且 signum ∈ 致命集 → TRAP；
+            // 其余 syscall / 其他信号 ALLOW。由 sg_syscall_handler 拦截并伪装成功。
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SG_NR_RT_SIGACTION, 1, 0),
             BPF_STMT(BPF_RET | BPF_K, 0x7fff0000u),
-            BPF_STMT(BPF_RET | BPF_K, 0x30000u),
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16), // args[0] = signum
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 11, 5, 0), // SIGSEGV
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 6, 4, 0),  // SIGABRT
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 7, 3, 0),  // SIGBUS
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 4, 2, 0),  // SIGILL
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 8, 1, 0),  // SIGFPE
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 31, 0, 1), // SIGSYS
+            BPF_STMT(BPF_RET | BPF_K, 0x30000u),    // TRAP
+            BPF_STMT(BPF_RET | BPF_K, 0x7fff0000u), // ALLOW
     };
     struct sock_fprog prog;
     prog.len = (unsigned short) (sizeof(filter) / sizeof(filter[0]));
@@ -642,8 +721,12 @@ static void install_self_guard_hooks() {
         if (orig_pthread_create(&th, nullptr, sg_signal_watchdog, nullptr) == 0) {
             pthread_detach(th);
         }
+        pthread_t hb;
+        if (orig_pthread_create(&hb, nullptr, sg_heartbeat, nullptr) == 0) {
+            pthread_detach(hb);
+        }
     }
-    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218f (sigact-guard + signal-mod resolve)");
+    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218g (sigact-seccomp + heartbeat + sigterm)");
     LOGW("SelfGuard hooks installed");
 }
 

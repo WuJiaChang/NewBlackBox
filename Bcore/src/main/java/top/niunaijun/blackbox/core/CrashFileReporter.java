@@ -69,7 +69,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] CrashFileReporter installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261218f (sigact-guard; native-mirror; cam1-cxx)");
+        write(ts() + " [VER] perm-loc-fix=20261218g (sigact-seccomp; alive-heartbeat; sigterm-catch)");
         flushPre();
         // SelfGuard：拦截加固壳自杀（爱加密 drisk 等 kill(self) 行为）+ 检测线程识别
         try {
@@ -173,7 +173,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] server-trace installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261218f (sigact-guard; native-mirror; cam1-cxx)");
+        write(ts() + " [VER] perm-loc-fix=20261218g (sigact-seccomp; alive-heartbeat; sigterm-catch)");
         flushPre();
     }
 

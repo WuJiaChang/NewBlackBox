@@ -618,3 +618,49 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 - `[CAM1] cxx hook ... ok` / `cxx sym NOTFOUND`，`cxx connect -> ptr` 是否 null，
   `cxx getCameraInfo ... -> -1` 确认是 getCameraInfo 返回 PERMISSION_DENIED；
 - `setup17 attr fields i0/i1/i2/s1/s2` 里 uid/pkg 是否与 uid=10032/top.niunaijun.blackbox 一致。
+
+### 第十六层日志判读结论（2026-12-21 10:38，trace 17175，server 15870，build 20261218f）
+
+- 本次是“静默消失”，不是前几轮的相机失败退出链：
+  - 10:38:25.699 `CmftLiveMainActivity` create，onCreate 走到 691 行（RenderScript context、
+    拷 assets 模型、`CmftPoseNative.nativePoseInitMap`），**没有 resume、没有 Camera.open、
+    没有 `[CAM1] setup17 enter`**，更没有 finish/quitCode；
+  - 26.1~32.8 只有 SDK 初始化期的 `getSplitPermissions` / `checkPermissionForDevice(LOCATION)` /
+    `getActiveNetworkInfo` 等调用，32.838 之后 trace 与 `native_log.txt` 同时归零；
+  - guest 17175 与 server `:black` 15870 在同一秒（~10:38:33）一起停笔；`native_log.txt`
+    最后一条是 10:38:25.904 的 `[SIGNAL-REARM] why=watchdog sig=6/7 old=libijmdetect-drisk.so+0x71400`，
+    之后**没有任何 `[SIGNAL]` / `[SELF-KILL]` / `[SELF-KILL-SYSCALL]` / `[SIGACT-BLOCK]`**，
+    也没有 tombstone/debuggerd 行。
+  - 结论：死法有两种可能，现有日志分不清：
+    a) 壳在崩溃前瞬间用**直接 rt_sigaction syscall**（绕过 Dobby 的 libc `sigaction` 钩子）
+       换上 bionic/自己的处理器再触发致命信号 → 我们的 handler 没跑，无 `[SIGNAL]`；
+    b) 外部 SIGKILL / 整包被杀（三个进程同秒消失更支持这一条）。
+- 其他信息：
+  - `[CAM1] cxx sym NOTFOUND` ×4：`libcamera_client.so` 能打开但 `Camera::connect`/`getCameraInfo`
+    的 mangled 名查不到（AOSP main 的签名确实是 `connect(int,int,int,bool,const AttributionSourceState&,int32_t)`，
+    推测 API 37 该库符号不再导出或被裁剪；C++ 钩子此路暂时不通，`setup17` 钩子仍有效）。
+  - `[SIGACT-BLOCK]` 证明 libc `sigaction` 钩子有效：Bugly 想装 SIGILL/SIGSEGV/SIGABRT/SIGFPE/SIGBUS
+    五路处理器全部被拒（`libBugly_Native.so+0x860c`），SIGTRAP(5) 不在拦截集内仍被它装上，
+    随后被看门狗重装回我们的处理器。
+
+本次修改（build `20261218g`，纯诊断，SelfGuardHook 为主）：
+1. **seccomp 内核层锁死 rt_sigaction**（arm64 nr=134 / arm=174）：signum ∈
+   {SIGSEGV,SIGABRT,SIGBUS,SIGILL,SIGFPE,SIGSYS} 的 `rt_sigaction` 一律 TRAP 进 `sg_syscall_handler`，
+   记录 `[SIGACT-SEC] sig= new= oldp= tid= caller_pc=` 并伪装返回 0（不真正安装）；
+   `act==NULL` 的查询填回“是本组处理器 + SA_SIGINFO”，看门狗不再误判重装。
+   这样无论壳走 libc 还是裸 `svc rt_sigaction`，致命信号处理器都换不走。
+2. 致命信号 handler 尾部改为 `syscall(__NR_exit_group, 128+sig)` 直接结束（seccomp 锁住后无法恢复
+   SIG_DFL，避免 `raise()` 回到自己处理器无限递归）。
+3. SIGTERM 接入 `sg_signal_handler`（`[SIGNAL] sig=15 ...` 后退出），抓外部 SIGTERM 终止。
+4. 新增心跳线程 `[ALIVE] pid= tick=` 每秒一行直写 `native_log.txt`（不吃 400 条事件上限），
+   用来精确读死亡时刻、区分“进程还活着但日志停了”。
+5. `CrashFileReporter` 版本标记 → `20261218g (sigact-seccomp; alive-heartbeat; sigterm-catch)`。
+
+下次复测看：
+- `[SIGACT-SEC]`：谁在裸 syscall 抢处理器（pc 用 dladdr 反查在 `sg_syscall_handler` 里没做，
+  先看 sig / new 指针域段）；出现它就说明锁已生效、壳的替换被吞掉；
+- `[SIGNAL] sig=...`（这次若真发生致命信号必有，且 `[SIGNAL-MOD]` 给模块+偏移）；
+- `[ALIVE]` 最后 tick 的时间戳与 trace 最后一行对比：若 `[ALIVE]` 在 trace 停止后还在继续，
+  说明只是 trace 写入停了、进程没死；若同时断，看断点前最后一条是 `[SIGACT-SEC]` 还是纯空白。
+- 还需要设备侧真正的崩溃 logcat（`adb logcat -b crash -d` 或 10:38:32~34 的全量 logcat），
+  才能区分 SIGKILL(外部) 和 fatal signal。
