@@ -421,6 +421,10 @@ static void *sg_signal_watchdog(void *arg) {
     return nullptr;
 }
 
+// 20261218o: 由心跳线程周期扫描 /proc/self/maps，给新出现的 /data/*.so 可执行段
+// 叠加一层只拦 exit_group 的 seccomp 过滤器（见下文 sg_arm_exit_trap_tick）。
+static void sg_arm_exit_trap_tick();
+
 // 20261218g: 每秒一行 [ALIVE] 直接落 native_log，精确标出进程死亡时刻（不受事件上限影响）
 static void *sg_heartbeat(void *arg) {
     (void) arg;
@@ -439,6 +443,7 @@ static void *sg_heartbeat(void *arg) {
                 (void) ignored;
             }
         }
+        sg_arm_exit_trap_tick();
     }
     return nullptr;
 }
@@ -468,12 +473,196 @@ static void *sg_heartbeat(void *arg) {
 #define SG_NR_TKILL  130
 #define SG_NR_TGKILL 131
 #define SG_NR_RT_SIGACTION 134
+#define SG_NR_EXIT_GROUP  94
 #else
 #define SG_NR_KILL   37
 #define SG_NR_TKILL  238
 #define SG_NR_TGKILL 268
 #define SG_NR_RT_SIGACTION 174
+#define SG_NR_EXIT_GROUP  248
 #endif
+
+#ifndef __NR_seccomp
+#if defined(__aarch64__)
+#define __NR_seccomp 277
+#else
+#define __NR_seccomp 354
+#endif
+#endif
+#ifndef SECCOMP_FILTER_FLAG_TSYNC
+#define SECCOMP_FILTER_FLAG_TSYNC 1
+#endif
+#ifndef SECCOMP_SET_MODE_FILTER
+#define SECCOMP_SET_MODE_FILTER 1
+#endif
+
+// 20261218o: 20261218n 复测里进程在 tick=45 后静默消失（无 [SIGNAL]/[SELF-KILL]/
+// [SYSCALL]），libc 层 hook 全部装上了却什么都没抓到。剩下的两条路：
+//   (a) 壳/风控 native 用裸 svc 发 exit_group(94) —— 绕过 libc exit/_exit/syscall；
+//   (b) 外部进程 SIGKILL —— 进程内无法捕获。
+// 为了区分两者，给 exit_group 叠加一层 seccomp TRAP，但**只拦 IP 落在 /data/*.so
+// 可执行段里** 的调用（guest 的 jklive/爱加密/宿主 .so），system libc/art 与
+// exec 出来的 shell 子进程都不在命中范围，避免重演 v6 误伤子进程退出。
+// 命中后在 sg_syscall_handler 记 [EXITGRP-SYSCALL]（带模块+偏移）再放行真实退出。
+struct SgRange {
+    uint32_t lo_lo, lo_hi, hi_lo, hi_hi;
+};
+
+static SgRange g_trapped[64];
+static int g_trapped_n = 0;
+
+struct SgBpfBuilder {
+    struct sock_filter ins[320];
+    int n;
+    int lbl[80];
+    int nl;
+    struct { int idx; int field; int lbl; } fix[160];
+    int nf;
+
+    void init() { n = 0; nl = 0; nf = 0; }
+    int add_label() { lbl[nl] = -1; return nl++; }
+    void bind(int l) { lbl[l] = n; }
+    void emit(uint16_t code, uint8_t jt, uint8_t jf, uint32_t k) {
+        ins[n].code = code; ins[n].jt = jt; ins[n].jf = jf; ins[n].k = k; n++;
+    }
+    void jmp(uint16_t code, uint32_t k, int jt_l, int jf_l) {
+        int i = n;
+        ins[n].code = code; ins[n].jt = 0; ins[n].jf = 0; ins[n].k = k; n++;
+        if (jt_l >= 0) { fix[nf].idx = i; fix[nf].field = 0; fix[nf].lbl = jt_l; nf++; }
+        if (jf_l >= 0) { fix[nf].idx = i; fix[nf].field = 1; fix[nf].lbl = jf_l; nf++; }
+    }
+    bool resolve() {
+        for (int i = 0; i < nf; i++) {
+            int t = lbl[fix[i].lbl];
+            if (t < 0) return false;
+            int dist = t - (fix[i].idx + 1);
+            if (dist < 0 || dist > 255) return false;
+            if (fix[i].field == 0) ins[fix[i].idx].jt = (uint8_t) dist;
+            else ins[fix[i].idx].jf = (uint8_t) dist;
+        }
+        return true;
+    }
+};
+
+static void sg_arm_exit_trap_tick() {
+    if (g_trapped_n >= 64) return;
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (f == nullptr) return;
+    SgRange batch[16];
+    char paths[16][96];
+    int bn = 0;
+    char line[768];
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        unsigned long start = 0, end = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
+        if (end <= start || perms[2] != 'x') continue;
+        char *p = strstr(line, "/data/");
+        if (p == nullptr) continue;
+        if (strstr(p, ".so") == nullptr) continue;
+        if (strstr(p, "libblackbox.so") != nullptr) continue;
+        char *nlp = strchr(p, '\n');
+        if (nlp != nullptr) *nlp = 0;
+        uint64_t lo = (uint64_t) start, hi = (uint64_t) end;
+        bool dup = false;
+        for (int i = 0; i < g_trapped_n; i++) {
+            if (g_trapped[i].lo_lo == (uint32_t) lo && g_trapped[i].lo_hi == (uint32_t) (lo >> 32)
+                && g_trapped[i].hi_lo == (uint32_t) hi && g_trapped[i].hi_hi == (uint32_t) (hi >> 32)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        for (int i = 0; i < bn; i++) {
+            if (batch[i].lo_lo == (uint32_t) lo && batch[i].lo_hi == (uint32_t) (lo >> 32)
+                && batch[i].hi_lo == (uint32_t) hi && batch[i].hi_hi == (uint32_t) (hi >> 32)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (bn >= 16) break;
+        batch[bn].lo_lo = (uint32_t) lo;
+        batch[bn].lo_hi = (uint32_t) (lo >> 32);
+        batch[bn].hi_lo = (uint32_t) hi;
+        batch[bn].hi_hi = (uint32_t) (hi >> 32);
+        snprintf(paths[bn], sizeof(paths[bn]), "%s", p);
+        bn++;
+    }
+    fclose(f);
+    if (bn == 0) return;
+
+    uint32_t arch =
+#if defined(__aarch64__)
+            AUDIT_ARCH_AARCH64;
+#else
+            AUDIT_ARCH_ARM;
+#endif
+    SgBpfBuilder b;
+    b.init();
+    // arch 检查：不等 → ALLOW（bool 跳过 RET）
+    b.emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4);
+    b.emit(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, arch);
+    b.emit(BPF_RET | BPF_K, 0, 0, 0x7fff0000u);
+    // nr != exit_group → ALLOW
+    b.emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0);
+    b.emit(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, SG_NR_EXIT_GROUP);
+    b.emit(BPF_RET | BPF_K, 0, 0, 0x7fff0000u);
+    for (int i = 0; i < bn; i++) {
+        int L_OUT = b.add_label();
+        int L_LOW = b.add_label();
+        // ip_hi > hi_hi -> OUT
+        b.emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 12);
+        b.jmp(BPF_JMP | BPF_JGT | BPF_K, batch[i].hi_hi, L_OUT, -1);
+        // ip_hi == hi_hi -> 比较 ip_lo；否则(<) 直接去下界检查
+        b.jmp(BPF_JMP | BPF_JEQ | BPF_K, batch[i].hi_hi, -1, L_LOW);
+        // ip_lo >= hi_lo -> OUT
+        b.emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 8);
+        b.jmp(BPF_JMP | BPF_JGE | BPF_K, batch[i].hi_lo, L_OUT, -1);
+        b.bind(L_LOW);
+        // ip_hi > lo_hi -> TRAP（inline RET TRAP，避免远跳）
+        b.emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 12);
+        b.emit(BPF_JMP | BPF_JGT | BPF_K, 0, 1, batch[i].lo_hi);
+        b.emit(BPF_RET | BPF_K, 0, 0, 0x30000u);
+        // ip_hi == lo_hi -> 比较 ip_lo；否则(<) -> OUT
+        b.jmp(BPF_JMP | BPF_JEQ | BPF_K, batch[i].lo_hi, -1, L_OUT);
+        // ip_lo >= lo_lo -> TRAP
+        b.emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 8);
+        b.emit(BPF_JMP | BPF_JGE | BPF_K, 0, 1, batch[i].lo_lo);
+        b.emit(BPF_RET | BPF_K, 0, 0, 0x30000u);
+        b.bind(L_OUT);
+    }
+    b.emit(BPF_RET | BPF_K, 0, 0, 0x7fff0000u);
+
+    if (!b.resolve() || b.n > 300) {
+        sg_log("[NATIVE] [EXITTRAP] build failed n=%d ranges=%d", b.n, bn);
+        return;
+    }
+    struct sock_fprog prog;
+    prog.len = (unsigned short) b.n;
+    prog.filter = b.ins;
+    long r = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog);
+    if (r != 0) {
+        sg_log("[NATIVE] [EXITTRAP] seccomp TSYNC FAIL errno=%d insns=%d ranges=%d",
+               errno, b.n, bn);
+        return;
+    }
+    for (int i = 0; i < bn; i++) {
+        g_trapped[g_trapped_n++] = batch[i];
+    }
+    char sum[300];
+    int off = 0;
+    sum[0] = 0;
+    for (int i = 0; i < bn && i < 4; i++) {
+        int w = snprintf(sum + off, sizeof(sum) - (size_t) off, "%s%s",
+                         i == 0 ? "" : ",", strrchr(paths[i], '/') != nullptr
+                         ? strrchr(paths[i], '/') + 1 : paths[i]);
+        if (w > 0) off += w;
+        if (off >= (int) sizeof(sum) - 4) break;
+    }
+    sg_log("[NATIVE] [EXITTRAP] armed new=%d total=%d insns=%d libs=%s",
+           bn, g_trapped_n, b.n, sum);
+}
 
 static void sg_syscall_handler(int sig, siginfo_t *info, void *ucontext) {
     ucontext_t *uc = (ucontext_t *) ucontext;
@@ -498,6 +687,34 @@ static void sg_syscall_handler(int sig, siginfo_t *info, void *ucontext) {
         return;
     }
     int sc_nr = info != nullptr ? info->si_syscall : -1;
+    if (sc_nr == SG_NR_EXIT_GROUP) {
+        long status = (long) regs[0];
+        void *pcaddr = (void *) (uintptr_t) pc;
+        const char *mod = "?";
+        unsigned long moff = 0;
+        Dl_info di;
+        if (dladdr(pcaddr, &di) != 0 && di.dli_fname != nullptr) {
+            mod = di.dli_fname;
+            moff = (unsigned long) pcaddr - (unsigned long) di.dli_fbase;
+        }
+        sg_log_raw("[EXITGRP-SYSCALL] status=%ld pc=%p mod=%s+0x%lx tid=%d",
+                   status, pcaddr, mod, moff, (int) syscall(__NR_gettid));
+        // 真实退出：libc 的 syscall 指令在 /apex 或 /system，不在被 trap 的 /data 范围，
+        // 不会再触发本过滤器；这里直接复用 libc syscall() 完成 exit_group。
+        syscall(__NR_exit_group, status);
+        // 理论上不会回来；若回来则跳过 svc 防止死循环
+        regs[0] = 0;
+#if defined(__aarch64__)
+        if ((*(uint32_t *) pc & 0xFFE0001Fu) == 0xD4000001u) {
+            uc->uc_mcontext.pc = pc + 4;
+        }
+#else
+        if ((*(uint32_t *) pc & 0xFF000000u) == 0xEF000000u) {
+            uc->uc_mcontext.arm_pc = pc + 4;
+        }
+#endif
+        return;
+    }
     if (sc_nr == SG_NR_RT_SIGACTION) {
         // 20261218g: 内核层锁死致命信号的 rt_sigaction。壳若绕过 libc 符号钩子直接发
         // rt_sigaction syscall 换处理器，在这里拦下并伪装成功，保证我们的处理器不被换走；
@@ -677,6 +894,7 @@ static void install_seccomp_guard() {
 }
 #else
 static void install_seccomp_guard() {}
+static void sg_arm_exit_trap_tick() {}
 #endif
 
 // ---------------------------------------------------------------- sigaction 拦截
@@ -800,7 +1018,7 @@ static void install_self_guard_hooks() {
         }
         sg_log("[NATIVE] [BOOT] watchdog+heartbeat threads started hb=%d", hbr);
     }
-    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218n (sigsys-chain + natlog-fix)");
+    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218o (sigsys-chain + exitgrp-trap)");
     LOGW("SelfGuard hooks installed");
 }
 

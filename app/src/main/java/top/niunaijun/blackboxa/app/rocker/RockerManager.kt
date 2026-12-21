@@ -69,6 +69,10 @@ object RockerManager {
                     object : BaseActivityLifecycleCallback {
                         override fun onActivityStarted(activity: Activity) {
                             super.onActivityStarted(activity)
+                            if (isLiveAuthActivity(activity)) {
+                                note("[ROCKER] skip attach jklive activity=" + activity.javaClass.name)
+                                return
+                            }
                             try {
                                 FloatingView.get().attach(activity)
                                 Log.d(
@@ -85,6 +89,10 @@ object RockerManager {
 
                         override fun onActivityStopped(activity: Activity) {
                             super.onActivityStopped(activity)
+                            if (isLiveAuthActivity(activity)) {
+                                note("[ROCKER] skip detach jklive activity=" + activity.javaClass.name)
+                                return
+                            }
                             try {
                                 FloatingView.get().detach(activity)
                                 Log.d(
@@ -109,6 +117,28 @@ object RockerManager {
         } catch (e: Exception) {
             Log.e(TAG, "Error initializing RockerManager: ${e.message}")
             Log.e(TAG, "Stack trace: ", e)
+        }
+    }
+
+    /**
+     * 20261218o: 活体认证 Activity 不挂悬浮球。
+     * trace 31411 的 [HANG] 24 帧栈显示：主线程在 SurfaceView#performSurfaceTransaction
+     * 的 ReentrantLock 上被卡 4~10s，调用链正是
+     * FloatingView#attach <- RockerManager$init$2#onActivityStarted <- CmftLive* onStart；
+     * 同时悬浮窗/摇杆盖在活体相机窗口上本身就是风控靶子。活体期间跳过挂载与卸载。
+     */
+    private fun isLiveAuthActivity(activity: Activity?): Boolean {
+        if (activity == null) return false
+        val n = activity.javaClass.name
+        return n.contains(".jklive.") || n.startsWith("com.cmft.jklive")
+                || n.contains(".cmft.") || n.contains("ijiami")
+    }
+
+    private fun note(msg: String) {
+        try {
+            top.niunaijun.blackbox.core.CrashFileReporter.note(msg)
+        } catch (e: Throwable) {
+            Log.d(TAG, msg)
         }
     }
 

@@ -92,7 +92,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] CrashFileReporter installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261218n (sigsys-chain; natlog-fix)");
+        write(ts() + " [VER] perm-loc-fix=20261218o (sigsys-chain; exitgrp-trap)");
         flushPre();
         // SelfGuard：拦截加固壳自杀（爱加密 drisk 等 kill(self) 行为）+ 检测线程识别
         java.io.File natLog = nativeLogFile(context);
@@ -104,7 +104,8 @@ public final class CrashFileReporter {
         write(ts() + " [NLOG] native_log=" + natLog.getAbsolutePath()
                 + " parentExists=" + natLog.getParentFile().exists()
                 + " canWrite=" + natLog.getParentFile().canWrite()
-                + " exists=" + natLog.exists() + " len=" + natLog.length());
+                + " exists=" + natLog.exists() + " len=" + natLog.length()
+                + " (internal dir, mirrored below as [NLOG])");
         try {
             replayNativeCrash(natLog);
         } catch (Throwable t) {
@@ -190,7 +191,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] server-trace installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261218n (sigsys-chain; natlog-fix)");
+        write(ts() + " [VER] perm-loc-fix=20261218o (sigsys-chain; exitgrp-trap)");
         flushPre();
     }
 
@@ -520,7 +521,7 @@ public final class CrashFileReporter {
                     if (now - since >= 3000 && (lastNote == 0 || now - lastNote >= 1000)) {
                         lastNote = now;
                         StringBuilder sb = new StringBuilder();
-                        for (int i = 0; i < st.length && i < 24 && sb.length() < 1400; i++) {
+                        for (int i = 0; i < st.length && i < 36 && sb.length() < 2400; i++) {
                             if (i > 0) sb.append(" <- ");
                             sb.append(st[i].getClassName()).append('#')
                                     .append(st[i].getMethodName()).append(':')

@@ -948,3 +948,62 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
   `[SELF-KILL-SYSCALL]`（本轮已扩 replay），直接拿到自杀方式与 caller；
 - 若只有 `[ALIVE]` 断掉、无任何退出日志 → 外部 SIGKILL（系统/别的进程）或 inline svc `exit_group`；
 - `[HANG]` 24 帧栈会暴露 `ReentrantLock.lock()` 的调用者（哪个 SDK/框架帧把主线程卡 4~10s）。
+
+
+## 第二十四层（2026-12-21 17:26 trace 31411，build 20261218n 复测）
+
+- 宿主/访客 uid：trace 头 `[BOOT] ... pid=31411 uid=10261`，`[ENV] cmdline=com.mobile.zcfwnew uid=10001`；
+  外层 App 仍为 `com.iwhalecloud.nmc.oms`，活体 SDK 仍 `com.cmft.jklive.*`。
+- **`[NLOG]` 镜像链路已通**（上一轮 native_log 改内部目录生效）：
+  - `[BOOT] rawlog fd=107 errno=2 path=/data/user/0/top.niunaijun.blackbox/files/logs/native_log.txt`
+  - `[NLOG] native_log=... parentExists=true canWrite=true exists=true len=476`
+  - `[NLOG] mirror it=1/7/30 len=.. pos=..` 正常推进；`[ALIVE]` 每秒一条进 trace（tick=1..45）。
+  - 用户找不到 `native_log.txt` 是路径问题：该文件在应用内部私有目录 `files/logs/`，无 root 不可见；
+    trace 里的 `[NLOG]` 行就是它的实时镜像。
+- **闪退形态（静默死亡）**：
+  - 最后一条 `[ALIVE] pid=31411 tick=45` 在 17:27:35.861；trace 最后一行 17:27:36.056；server 侧
+    `delivered fix` 也在 17:27:36.050 停止 → 进程在 **17:27:36.0~36.9 之间**消失；
+  - 期间无 `[SIGNAL]`、`[SELF-KILL]`、`[EXIT`、`[SYSCALL] nr=93/94`、`[SIGSYS] unexpected`；
+    libc 钩子全装（`kill=0 tgkill=0 abort=0 exit=0 _exit=0 _Exit=0 syscall=0`）；
+  - 所以不是 libc 层 exit/退出，也不是被 seccomp 拦下的 kill/tgkill（那会留 `[SELF-KILL-SYSCALL]`）。
+    只剩两条路：native 裸 `svc #0` 发 `exit_group(94)`，或外部进程 SIGKILL（进程内不可捕获）。
+- **唯一一条 `[SYSCALL]`**：17:27:32.543 `nr=131 a0=31411 a1=31421 a2=3 tid=31569 caller=0x6d69859194`。
+  按 `[SIGNAL-REARM] old=libBugly_Native.so+0x860c oldp=0x6d6984b60c` 反推 libBugly 基址 0x6d69843000，
+  caller 为 `libBugly_Native.so+0x16194` → Bugly 线程给 tid 31421 发 SIGQUIT(3)（疑似栈 dump），
+  进程之后又活了 3.5s，不是死亡原因。
+- **`[HANG]` 首次拿到完整 24 帧栈（9 条）**：主线程卡在 `SurfaceView#performSurfaceTransaction`
+  的 `ReentrantLock` 上，调用链：
+  `FloatingView#attach:106 <- RockerManager$init$2#onActivityStarted:73 <- Application#dispatchActivityStarted
+   <- Activity#onStart <- BaseInstrumentationDelegate#callActivityOnStart <- ProxyInstrumentation#callActivityOnStart`；
+  两段：17:27:20~23 held 3~6s、17:27:27~31 held 3~7s——正好对应
+  `CmftLiveLoadingActivity` create 16.821→resume 22.882（卡 6.1s）与
+  `CmftLiveMainActivity` create 23.396→resume 27.883（卡 4.5s）。
+  即 **BlackBox 自己的悬浮球（RockerManager/EnFloatView，内含 RockerView/SurfaceView）挂在活体 Activity 上**，
+  触发 SurfaceView 事务锁死 + 主线程 4~10s 卡顿；悬浮窗盖在活体/相机窗口上本身也是风控靶子。
+- 相机：`setup17` 仍全 `ret=-1`、`compat=null` → `-22`，attr 108 字节格式同前（host pkg+uid=10261）；
+  Camera2 host/guest 自测 `onOpened id=0` 正常；活体仍 `EnvUnsafeQuit` 正常 destroy。
+- 另外本次 `[SIGACT-SEC]` 7 条（sig=11/7/6，`caller_pc=0x70937b590c`）是第三方（含活体/壳）用裸
+  `rt_sigaction` 装致命信号处理器被内核 trap，已伪装成功并记录；`[SIGACT-BLOCK]` 10 条全是 Bugly。
+
+本次修改（build `20261218o`，诊断 + 去掉自身干扰）：
+1. `SelfGuardHook.cpp`：
+   - 新增 `sg_arm_exit_trap_tick()`：心跳线程每秒扫 `/proc/self/maps`，收集新的 `/data/*.so` 可执行段
+     （排除 `libblackbox.so`），用 `seccomp(SECCOMP_SET_MODE_FILTER, TSYNC)` **叠加**一层只拦
+     `exit_group(94)` 且 IP 落在这些段的过滤器（BPF 校验由 Python 模拟器验证：命中 TRAP、越界 ALLOW、
+     `/system`/`/apex` libc 与子进程 shell 不受影响），安装结果记 `[EXITTRAP] armed new=.. total=.. libs=..`；
+   - `sg_syscall_handler` 增加 `sc_nr == 94` 分支：记 `[EXITGRP-SYSCALL] status=.. pc=.. mod=<so>+0x.. tid=..`
+     后用 libc `syscall()` 放行真实退出；
+   - `rev=` → `20261218o (sigsys-chain + exitgrp-trap)`。
+2. `CrashFileReporter.java`：
+   - `[NLOG] native_log=...` 后加 `(internal dir, mirrored below as [NLOG])` 说明；
+   - `[HANG]` 栈深度 24 帧/1400 字符 → **36 帧/2400 字符**（上次 24 帧仍被截断在 `cn.ijiami` 之前）；
+   - 版本 → `20261218o (sigsys-chain; exitgrp-trap)`。
+3. `RockerManager.kt`：`onActivityStarted/onActivityStopped` 对活体 Activity（类名含 `.jklive.`/
+   `.cmft.`/`ijiami`）跳过 `FloatingView.attach/detach`，并写 `[ROCKER] skip ...` 到 trace。
+
+下次复测看：
+- 有没有 `[EXITTRAP] armed ... libs=...`：出现说明 exit_group 陷阱装上且列出被抓的 .so；`TSYNC FAIL errno=`
+  则说明内核不允许同步（需换 Java 侧从主线程 TSYNC 调用）；
+- 有没有 `[EXITGRP-SYSCALL] ... mod=<xxx>.so+0x...`：有 → 直接拿到静默自杀的模块与偏移；
+  没有且心跳仍断 → 基本可判定外部 SIGKILL（系统/vivo /独立看门狗进程），改从风控痕迹（悬浮窗已被本轮去掉）排查；
+- `[ROCKER] skip attach jklive activity=...` 是否出现、`[HANG]` 是否消失（主线程不再被悬浮球锁 4~10s）。
