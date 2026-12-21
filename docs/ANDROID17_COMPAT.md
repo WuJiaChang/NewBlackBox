@@ -574,3 +574,47 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
   核对 uid/pkg 是否与 `Uid=10031 / top.niunaijun.blackbox` 一致；
 - `setup17 compat=<toString>` 看 `CameraCompatibilityInfo` 携带的 rotation/display 信息是否异常；
 - `#hostctx open(0,hostCtx)` 成败与 `camenv compat` 构造器列表。
+
+### 第十五层日志判读结论（2026-12-21 10:09，trace 11329，server 9394/13223，build 20261218e）
+
+- 相机侧拿到真实返回值（CameraHook 首次挂在 API 37 真签名上）：
+  - `[CAM1] hook setup17 installed sig=(Object,int,CameraCompatibilityInfo,boolean,Parcel,int)I`；
+  - `setup17 enter id=1 compatObj=1 forceSlow=0 policy=0 uid=10032 euid=10032 pid=11329 tid=12782`；
+    `setup17 compat=CameraCompatibilityInfo{mRotateAndCropRotation=-1, ...}`；
+    `setup17 attr parcel size=108 pos=0 marshall-fail`（marshall() 不可用，Parcel 里 uid/pkg 未读到）；
+  - `setup17 id=1 -> ret=-1`，id=0/1、两轮自测、`#late` 全部 `-1`；`#hostctx` 传 compat=null → `ret=-22`。
+  - 对照 AOSP `android_hardware_Camera.cpp`：`connect` 失败/attribution 解析失败 → `-EACCES(-13)`；
+    `getStatus()!=OK` → `NO_INIT(-19)`；`getCameraInfo`/`sendCommand` 的 rc 原样透传。
+    `-1 = PERMISSION_DENIED` 只可能来自透传，即 `Camera::getCameraInfo(...)`（或 sendCommand）返回了 -1。
+  - 活体仍同样链路：07.738 resume Main → 07.820 GLThread `Camera.open` ret=-1 → 07.823
+    `finish(CaptureErrorQuit)` → 08.005 onStop `ijiami_cmftlive.NCall#IV` 覆盖成 `EnvUnsafeQuit`。
+  - `[CAM2:host] onOpened id=0`、`[CAM2:guest] onOpened id=0` 均成功。
+- 闪退回归：
+  - `[SIGNAL-REARM]` 最后一条在 10:09:06.967（libijmdetect-drisk.so+0x71400），之后 ~16s 无重装记录；
+  - 10:09:23.249 主线程(11329/11329) 致命信号，走 **bionic debuggerd 处理器**：
+    `libc: failed to connect to tombstoned: Permission denied` + `missing crash_dump_fallback()`，
+    23.416 `libunwindstack: Unwinding thread 11406: Timeout waiting for ucontext`；
+    其余线程继续写 trace 到 10:09:27.578，guest 11329 与 server 9394 一起死，10:09:32 拉起 server 13223。
+  - trace 里没有 `[SIGNAL]`：`sg_log_raw` 只写 `native_log.txt`，trace 只在 install 时回放一次，
+    崩溃发生在 install 63s 后 → 该次 [SIGNAL] 只在设备 `files/logs/native_log.txt` 里。
+  - 说明 300ms 看门狗存在窗口（或看门狗线程被卡），处理器在崩溃瞬间是 bionic 的。
+
+本次修改（build `20261218f`，纯诊断）：
+1. `SelfGuardHook.cpp`：`[SIGNAL]` 增加 `spid` 发送者 pid；新增第二行 `[SIGNAL-MOD] sig tid pc=<lib+off> lr=<lib+off>`；
+   拦截 `sigaction`：SEGV/ABRT/BUS/ILL/FPE/SYS 的非本组自定义处理器一律拒绝并记
+   `[SIGACT-BLOCK] sig new=<handler> caller=<module+off>`（SIG_DFL/SIG_IGN 仍放行）；看门狗 300ms→100ms，
+   覆盖 SIGTRAP/SIGSYS；`rev=20261218f`。
+2. `CrashFileReporter.java`：新增 `startNativeLogMirror` 线程，150ms 轮询 `native_log.txt`，
+   把 `[SIGNAL*]`/`[SELF-KILL*]`/`[SIGACT*]` 实时镜像进 trace（`[NLOG] ...`）；版本 `20261218f`。
+3. `CameraHook.cpp`：Parcel marshall 失败时 `setDataPosition(0)+readInt/readString` 回退读
+   `fields i0/i1/i2/s1/s2` 后还原位置；在 `libcamera_client.so` 上用 Dobby 钩
+   `Camera::connect` / `CameraBase::connect` / `Camera::getCameraInfo` / `CameraBase::getCameraInfo`
+   （mangled 名精确匹配，匹配不上只记 `cxx sym NOTFOUND`），记录 `cxx connect id/sdk/rot/slow/policy -> ptr`
+   与 `cxx getCameraInfo id/rot/policy -> rc`。
+
+下次复测看：
+- `[NLOG] [SIGNAL] ...` + `[NLOG] [SIGNAL-MOD] pc=... lr=...`：崩溃信号、tid、模块+偏移；
+- `[SIGACT-BLOCK]` 是否出现（谁想抢处理器）；
+- `[CAM1] cxx hook ... ok` / `cxx sym NOTFOUND`，`cxx connect -> ptr` 是否 null，
+  `cxx getCameraInfo ... -> -1` 确认是 getCameraInfo 返回 PERMISSION_DENIED；
+- `setup17 attr fields i0/i1/i2/s1/s2` 里 uid/pkg 是否与 uid=10032/top.niunaijun.blackbox 一致。

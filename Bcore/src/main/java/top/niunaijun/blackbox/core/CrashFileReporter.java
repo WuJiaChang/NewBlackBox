@@ -69,7 +69,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] CrashFileReporter installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261218e (cam1-setup17-attr; hostctx-open)");
+        write(ts() + " [VER] perm-loc-fix=20261218f (sigact-guard; native-mirror; cam1-cxx)");
         flushPre();
         // SelfGuard：拦截加固壳自杀（爱加密 drisk 等 kill(self) 行为）+ 检测线程识别
         try {
@@ -93,6 +93,15 @@ public final class CrashFileReporter {
                         "Android/data/top.niunaijun.blackbox/files");
             }
             replayNativeCrash(new java.io.File(new java.io.File(base, "logs"), "native_log.txt"));
+        } catch (Throwable ignored) {
+        }
+        try {
+            java.io.File base = context != null ? context.getExternalFilesDir(null) : null;
+            if (base == null) {
+                base = new java.io.File(Environment.getExternalStorageDirectory(),
+                        "Android/data/top.niunaijun.blackbox/files");
+            }
+            startNativeLogMirror(new java.io.File(new java.io.File(base, "logs"), "native_log.txt"));
         } catch (Throwable ignored) {
         }
         startLogcatFeeder();
@@ -164,7 +173,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] server-trace installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261218e (cam1-setup17-attr; hostctx-open)");
+        write(ts() + " [VER] perm-loc-fix=20261218f (sigact-guard; native-mirror; cam1-cxx)");
         flushPre();
     }
 
@@ -353,6 +362,77 @@ public final class CrashFileReporter {
     }
 
     // ------------------------------------------------------------------
+
+    private static volatile boolean sNatMirrorStarted;
+
+    /**
+     * 20261218f: 实时把 native_log.txt 镜像进 trace。sg_log_raw（信号处理器内，不能走 JNI）
+     * 只写 native_log.txt，而原来只有下次启动 install() 时才回放——本次崩溃当场进程就死，
+     * [SIGNAL] 永远进不了 trace。现在 150ms 轮询追写，崩溃后到进程真正被杀（debuggerd
+     * 回退展开通常有数秒）足够把 [SIGNAL]/[SIGNAL-MOD]/[SIGACT-BLOCK] 带进 trace。
+     */
+    private static void startNativeLogMirror(final java.io.File f) {
+        if (f == null || sNatMirrorStarted) {
+            return;
+        }
+        sNatMirrorStarted = true;
+        final long[] pos = {f.exists() ? f.length() : 0};
+        Thread t = new Thread(() -> {
+            int total = 0;
+            while (total < 400) {
+                try {
+                    Thread.sleep(150);
+                } catch (InterruptedException ignored) {
+                }
+                try {
+                    if (!f.exists()) {
+                        continue;
+                    }
+                    long len = f.length();
+                    if (len < pos[0]) {
+                        pos[0] = 0;
+                    }
+                    if (len <= pos[0]) {
+                        continue;
+                    }
+                    long from = pos[0];
+                    if (len - from > 16384) {
+                        from = len - 16384;
+                    }
+                    java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
+                    try {
+                        byte[] tail = new byte[1];
+                        raf.seek(len - 1);
+                        raf.readFully(tail);
+                        if (tail[0] != '\n') {
+                            continue;
+                        }
+                        int n = (int) (len - from);
+                        byte[] buf = new byte[n];
+                        raf.seek(from);
+                        raf.readFully(buf);
+                        pos[0] = len;
+                        String chunk = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+                        for (String ln : chunk.split("\n")) {
+                            if (ln.contains("[SIGNAL") || ln.contains("[SELF-KILL")
+                                    || ln.contains("[SIGACT")) {
+                                write(ts() + " [NLOG] " + ln);
+                                total++;
+                                if (total >= 400) {
+                                    break;
+                                }
+                            }
+                        }
+                    } finally {
+                        raf.close();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "bb-natlog-tail");
+        t.setDaemon(true);
+        t.start();
+    }
 
     private static void openTarget(Context context) {
         String fileName = "blackbox_trace_" + Process.myPid() + "_"
