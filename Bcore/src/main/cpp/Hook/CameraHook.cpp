@@ -233,8 +233,10 @@ HOOK_JNI(jint, camera_native_setup17, JNIEnv *env, jobject thiz, jobject camera_
     cam_note_obj(env, "setup17 compat", compatInfo);
     cam_note_parcel(env, "setup17 attr", attributionParcel);
     cam_dump_native_parcel(env, "setup17 attrRaw", attributionParcel);
+    g_in_setup17++;
     jint ret = orig_camera_native_setup17(env, thiz, camera_this, cameraId, compatInfo,
                                           forceSlowJpeg, attributionParcel, devicePolicy);
+    g_in_setup17--;
     if (env->ExceptionCheck()) {
         cam_note(env, "[CAM1] setup17 id=%d orig-threw-exception", (int) cameraId);
         env->ExceptionDescribe();
@@ -337,6 +339,10 @@ static thread_local int g_tx_lock = 0;
 static int g_cam_tx_logs = 0;
 static int g_tx_total = 0;
 static int g_tx_probes = 0;
+// 20261218l: setup17 窗口标记（thread_local）。用于无条件记录窗口内所有 binder 事务
+// （不管 token 是不是 ICamera），验证 -1 是否来自 vivo 的其它服务调用。
+static thread_local int g_in_setup17 = 0;
+static int g_in17_logs = 0;
 
 static int32_t tx_read_i32(const uint8_t *raw, size_t sz, size_t off) {
     if (raw == nullptr || off + 4 > sz) return 0;
@@ -489,31 +495,6 @@ static void tx_after(int handle, uint32_t code, const void *data, void *reply,
                      size_t argOff, const char *token, int32_t ret) {
     bool cam = token[0] != 0 && strstr(token, "ICamera") != nullptr;
     int total = __sync_add_and_fetch(&g_tx_total, 1);
-    if (!cam) {
-        int n = __sync_fetch_and_add(&g_tx_probes, 1);
-        if (n < 6) {
-            char pbuf[440];
-            snprintf(pbuf, sizeof(pbuf), "[CAMTX] probe#%d/%d code=%u ret=%d tok=%.48s %s",
-                     n, total, (unsigned) code, (int) ret,
-                     token[0] != 0 ? token : "-", g_tx_dbg);
-            cam_note_any(pbuf);
-        }
-        return;
-    }
-    if (g_cam_tx_logs >= 240) return;
-    g_cam_tx_logs++;
-    int a0 = 0, a1 = 0, a2 = 0;
-    if (g_parcel_data && g_parcel_pos && g_parcel_size && g_parcel_setpos
-        && data != nullptr && argOff > 0) {
-        size_t save = g_parcel_pos(data);
-        g_parcel_setpos(data, 0);
-        const uint8_t *raw = g_parcel_data(data);
-        size_t sz = g_parcel_size(data);
-        a0 = tx_read_i32(raw, sz, argOff);
-        a1 = tx_read_i32(raw, sz, argOff + 4);
-        a2 = tx_read_i32(raw, sz, argOff + 8);
-        g_parcel_setpos(data, save);
-    }
     int ex = 999, svc = -999, r0 = 0, r1 = 0, r2 = 0;
     if (reply != nullptr && g_parcel_data && g_parcel_pos && g_parcel_size
         && g_parcel_setpos) {
@@ -538,6 +519,41 @@ static void tx_after(int handle, uint32_t code, const void *data, void *reply,
             svc = tx_read_i32(rb, sz, off);
         }
         g_parcel_setpos(reply, save);
+    }
+    if (!cam) {
+        // setup17 窗口内的所有非相机事务（ServiceManager / vivo 权限服务等）
+        if (g_in_setup17 > 0 && g_in17_logs < 80) {
+            g_in17_logs++;
+            char ibuf[560];
+            snprintf(ibuf, sizeof(ibuf),
+                     "[CAMTX] in17#%d tok=%.48s code=%u ret=%d ex=%d svc=%d r0=%d r1=%d r2=%d %s",
+                     g_in17_logs, token[0] != 0 ? token : "-", (unsigned) code,
+                     (int) ret, ex, svc, r0, r1, r2, g_tx_dbg);
+            cam_note_any(ibuf);
+        }
+        int n = __sync_fetch_and_add(&g_tx_probes, 1);
+        if (n < 6) {
+            char pbuf[440];
+            snprintf(pbuf, sizeof(pbuf), "[CAMTX] probe#%d/%d code=%u ret=%d tok=%.48s %s",
+                     n, total, (unsigned) code, (int) ret,
+                     token[0] != 0 ? token : "-", g_tx_dbg);
+            cam_note_any(pbuf);
+        }
+        return;
+    }
+    if (g_cam_tx_logs >= 240) return;
+    g_cam_tx_logs++;
+    int a0 = 0, a1 = 0, a2 = 0;
+    if (g_parcel_data && g_parcel_pos && g_parcel_size && g_parcel_setpos
+        && data != nullptr && argOff > 0) {
+        size_t save = g_parcel_pos(data);
+        g_parcel_setpos(data, 0);
+        const uint8_t *raw = g_parcel_data(data);
+        size_t sz = g_parcel_size(data);
+        a0 = tx_read_i32(raw, sz, argOff);
+        a1 = tx_read_i32(raw, sz, argOff + 4);
+        a2 = tx_read_i32(raw, sz, argOff + 8);
+        g_parcel_setpos(data, save);
     }
     char buf[420];
     snprintf(buf, sizeof(buf),

@@ -820,3 +820,42 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 - 相机事务 `req/rsp` hex：确认 `code=2` 到底是什么方法、reply 是否真有 `EX_SERVICE_SPECIFIC`；
 - 若 setup17 内依旧零 binder：`-1` 只能是本地逻辑（attr 解析 / 权限校验 / compat 校验），
   下一步直接在 native_setup 入口用 hexdump 对比「我们产出的 attr」与「AOSP 期望格式」。
+
+## 第二十一层（2026-12-21 15:44 trace 18287，build 20261218k 复测）
+
+- 无闪退，SIGSYS 链式稳定，活体流程同前（`EnvUnsafeQuit` 覆盖，正常 destroy）。uid=10218。
+- **attr parcel 原始字节解出来了**（`setup17 attrRaw native pos=0 sz=108`，hex 完整 108 字节）：
+  - 开头 4 字节 `6c000000` = **108 = dataSize**，即 Android 17 的 Parcelable 编码带 4 字节长度前缀
+    （AIDL 请求里 `AttributionSourceState` 内联时同样以 `6c000000` 开头，说明是框架统一行为）；
+  - 之后字段清晰可读：pid=18287、uid=10218、`0`、String16 `top.niunaijun.blackbox`（len=22，host 包名）、
+    `-1`、以及尾部 binder token / 其它字段。**attribution 本身没有写坏**，之前 "marshall-fail" 只是
+    Java `marshall()` 的假象，native 实际拿到的是完整可读的 Parcel。
+  - 注意：attr 里是 **host 包名 `top.niunaijun.blackbox` + uid 10218**（不是 guest 的
+    `com.mobile.zcfwnew` / 10001），这是 `ActivityThread.currentApplication().getApplicationContext()`
+    在 BlackBox 里的归因结果。
+- **`[CAMTX]` 相机事务首次完整摊开**（87 条）：
+  - 事务码对齐：`code=1`（请求带 AttributionSourceState，返回 2）每次 `setup17` 前必调；
+    `code=2` 带字符串 `2.0.6` / `4.0.0` / `3.0.0`（vivo 扩展的版本/初始化方法，返回空 Status）；
+    `code=6 addListener`、`code=7 getConcurrentCameraIds`、`code=11 getCameraCharacteristics`、
+    `code=5 connectDevice`、`code=3 connect`、`code=12/13`；Camera2 全链路 reply 正常（`ex=0`）。
+  - 所有 reply 都是 `ex=0`，**没有任何一条 `EX_SERVICE_SPECIFIC`**。
+  - **关键：`setup17 enter`（15:45:00.151）到 `setup17 -> ret=-1`（.152）之间仍然零条
+    `ICamera*` binder 事务**，1ms 内返回。Camera2 的 `connectDevice` 能正常走通且被捕获，
+    说明钩子没问题，`-1` 确实发生在 `native_setup` 内部、调 `Camera::connect` 之前（或 connect 本地早退）。
+  - AOSP Android 17 `android_hardware_Camera_native_setup` 的返回码只有：attribution 解析失败 `-EINVAL(-22)`、
+    compat 转换失败 `-EINVAL`、`Camera::connect` 返回 NULL `-EACCES(-13)`、`getStatus()` `NO_INIT(-19)`、
+    以及 connect 之后 `getCameraInfo`/`sendCommand` 的 rc。**没有一处直接返回 -1**；
+    `-1` = `-EPERM`(PERMISSION_DENIED)，只能是 vivo 改过的本地分支/权限判断。
+
+本次修改（build `20261218l`，纯诊断）：
+1. `CameraHook.cpp`：
+   - 新增 `thread_local g_in_setup17` 窗口标记：`setup17` 钩子调 orig 前置 1、返回后清 0；
+   - `tx_after` 里 reply 解析提到最前，`!cam` 分支新增 `[CAMTX] in17#n tok=... code= ret= ex= svc= r0..r2 <sz+前40字节hex>`，
+     把 `setup17` 窗口内**所有** binder 事务（不管 token 是不是 ICamera：ServiceManager / vivo 权限服务 /
+     appops 等）无条件记下来，上限 80 条。
+2. `CrashFileReporter.java` / `SelfGuardHook.cpp`：版本标记 → `20261218l (sigsys-chain; in17-binder)`。
+
+下次复测看：
+- `[CAMTX] in17#...` 有没有：有 → 看 token 是哪个 vivo/系统服务、reply 的 ex/svc，基本就是 -1 的出处；
+- 一条都没有 → `-1` 是 `native_setup`/`Camera::connect` 内纯本地分支（不碰 binder），
+  下一步考虑在 setup17 入口直接构造/对比 AOSP 期望的 attr 格式，或从 `libcamera_client.so` 反查 connect 调用点。
