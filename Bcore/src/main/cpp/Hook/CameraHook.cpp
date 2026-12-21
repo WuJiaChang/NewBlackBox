@@ -218,6 +218,12 @@ static void cam_note_parcel_fields(JNIEnv *env, const char *tag, jobject parcel,
 
 static void cam_dump_native_parcel(JNIEnv *env, const char *tag, jobject jparcel);
 
+// 20261218l: setup17 窗口标记（thread_local）。用于无条件记录窗口内所有 binder 事务
+// （不管 token 是不是 ICamera），验证 -1 是否来自 vivo 的其它服务调用。
+// 必须在 setup17 钩子之前声明（tx_after 里也会用到）。
+static thread_local int g_in_setup17 = 0;
+static int g_in17_logs = 0;
+
 // ---------------------------------------------------------------- Android 17 (vivo API 37)
 // Java 侧实际签名（trace camenv methods 实测）：
 //   native_setup(java.lang.Object, int, android.content.res.CameraCompatibilityInfo,
@@ -339,10 +345,6 @@ static thread_local int g_tx_lock = 0;
 static int g_cam_tx_logs = 0;
 static int g_tx_total = 0;
 static int g_tx_probes = 0;
-// 20261218l: setup17 窗口标记（thread_local）。用于无条件记录窗口内所有 binder 事务
-// （不管 token 是不是 ICamera），验证 -1 是否来自 vivo 的其它服务调用。
-static thread_local int g_in_setup17 = 0;
-static int g_in17_logs = 0;
 
 static int32_t tx_read_i32(const uint8_t *raw, size_t sz, size_t off) {
     if (raw == nullptr || off + 4 > sz) return 0;
