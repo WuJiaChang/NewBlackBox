@@ -216,6 +216,8 @@ static void cam_note_parcel_fields(JNIEnv *env, const char *tag, jobject parcel,
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
+static void cam_dump_native_parcel(JNIEnv *env, const char *tag, jobject jparcel);
+
 // ---------------------------------------------------------------- Android 17 (vivo API 37)
 // Java 侧实际签名（trace camenv methods 实测）：
 //   native_setup(java.lang.Object, int, android.content.res.CameraCompatibilityInfo,
@@ -230,6 +232,7 @@ HOOK_JNI(jint, camera_native_setup17, JNIEnv *env, jobject thiz, jobject camera_
              (int) syscall(__NR_gettid));
     cam_note_obj(env, "setup17 compat", compatInfo);
     cam_note_parcel(env, "setup17 attr", attributionParcel);
+    cam_dump_native_parcel(env, "setup17 attrRaw", attributionParcel);
     jint ret = orig_camera_native_setup17(env, thiz, camera_this, cameraId, compatInfo,
                                           forceSlowJpeg, attributionParcel, devicePolicy);
     if (env->ExceptionCheck()) {
@@ -340,6 +343,48 @@ static int32_t tx_read_i32(const uint8_t *raw, size_t sz, size_t off) {
     int32_t v;
     memcpy(&v, raw + off, 4);
     return v;
+}
+
+// 直接把 Java Parcel 的 native 缓冲区摊开：android.os.Parcel 里有 mNativePtr(long)
+// 指向 libbinder 的 Parcel*；用已解析的 data/dataSize/dataPosition 取原始字节。
+static void cam_dump_native_parcel(JNIEnv *env, const char *tag, jobject jparcel) {
+    if (jparcel == nullptr) return;
+    if (g_parcel_data == nullptr || g_parcel_pos == nullptr || g_parcel_size == nullptr) {
+        cam_note(env, "[CAM1] %s native parcel syms missing", tag);
+        return;
+    }
+    jclass pc = env->GetObjectClass(jparcel);
+    jfieldID fid = env->GetFieldID(pc, "mNativePtr", "J");
+    if (fid == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        cam_note(env, "[CAM1] %s mNativePtr field NOTFOUND", tag);
+        env->DeleteLocalRef(pc);
+        return;
+    }
+    jlong nptr = env->GetLongField(jparcel, fid);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (nptr == 0) {
+        cam_note(env, "[CAM1] %s mNativePtr=0", tag);
+        env->DeleteLocalRef(pc);
+        return;
+    }
+    const void *p = reinterpret_cast<const void *>(nptr);
+    const uint8_t *raw = g_parcel_data(p);
+    size_t sz = g_parcel_size(p);
+    size_t pos = g_parcel_pos(p);
+    char hex[2 * 120 + 1];
+    int hp = 0;
+    if (raw != nullptr) {
+        static const char *hd = "0123456789abcdef";
+        size_t n = sz < 120 ? sz : 120;
+        for (size_t i = 0; i < n; i++) {
+            hex[hp++] = hd[raw[i] >> 4];
+            hex[hp++] = hd[raw[i] & 0xf];
+        }
+    }
+    hex[hp] = 0;
+    cam_note(env, "[CAM1] %s native pos=%d sz=%d h=%.240s", tag, (int) pos, (int) sz, hex);
+    env->DeleteLocalRef(pc);
 }
 
 static thread_local char g_tx_dbg[220];   // 本线程最近一次 tx_scan 的诊断串（sz + 前 40 字节 hex）
@@ -494,11 +539,53 @@ static void tx_after(int handle, uint32_t code, const void *data, void *reply,
         }
         g_parcel_setpos(reply, save);
     }
-    char buf[380];
+    char buf[420];
     snprintf(buf, sizeof(buf),
-             "[CAMTX] %.52s h=%d code=%u ret=%d a0=%d a1=%d a2=%d ex=%d svc=%d r0=%d r1=%d r2=%d",
-             token, handle, (unsigned) code, (int) ret, a0, a1, a2, ex, svc, r0, r1, r2);
+             "[CAMTX] %.44s code=%u ret=%d tid=%d a0=%d a1=%d a2=%d ex=%d svc=%d r0=%d r1=%d r2=%d",
+             token, (unsigned) code, (int) ret, (int) syscall(__NR_gettid),
+             a0, a1, a2, ex, svc, r0, r1, r2);
     cam_note_any(buf);
+    // 原始字节摊开（仅前 24 条相机事务，防止 trace 膨胀）
+    if (g_cam_tx_logs <= 24) {
+        static const char *hd = "0123456789abcdef";
+        char hex[2 * 150 + 1];
+        int hp = 0;
+        if (g_parcel_data && g_parcel_pos && g_parcel_size && g_parcel_setpos
+            && data != nullptr) {
+            size_t save = g_parcel_pos(data);
+            g_parcel_setpos(data, 0);
+            const uint8_t *raw = g_parcel_data(data);
+            size_t sz = g_parcel_size(data);
+            size_t n = sz < 150 ? sz : 150;
+            for (size_t i = 0; raw != nullptr && i < n; i++) {
+                hex[hp++] = hd[raw[i] >> 4];
+                hex[hp++] = hd[raw[i] & 0xf];
+            }
+            g_parcel_setpos(data, save);
+        }
+        hex[hp] = 0;
+        snprintf(buf, sizeof(buf), "[CAMTX] req ok=%d code=%u h=%.300s",
+                 data != nullptr ? 1 : 0, (unsigned) code, hex);
+        cam_note_any(buf);
+        hp = 0;
+        size_t rsz = 0;
+        if (reply != nullptr && g_parcel_data && g_parcel_pos && g_parcel_size
+            && g_parcel_setpos) {
+            size_t save = g_parcel_pos(reply);
+            g_parcel_setpos(reply, 0);
+            const uint8_t *rb = g_parcel_data(reply);
+            rsz = g_parcel_size(reply);
+            size_t n = rsz < 64 ? rsz : 64;
+            for (size_t i = 0; rb != nullptr && i < n; i++) {
+                hex[hp++] = hd[rb[i] >> 4];
+                hex[hp++] = hd[rb[i] & 0xf];
+            }
+            g_parcel_setpos(reply, save);
+        }
+        hex[hp] = 0;
+        snprintf(buf, sizeof(buf), "[CAMTX] rsp sz=%d h=%.128s", (int) rsz, hex);
+        cam_note_any(buf);
+    }
 }
 
 static int32_t my_ipc_transact(void *self, int32_t handle, uint32_t code,

@@ -782,3 +782,41 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 - probe 的 `raw=? sz=? h=`：`raw=0` 或 `sz=0` = 符号调用姿势不对（需换 `Parcel::data()` 的
   this 偏移或改用 `setDataPosition`+Java Parcel 反射）；`h=` 能直接看出头有多长；
 - 有没有 `[CAMTX] ICamera...` 命中（兜底搜索生效的话必中），再看 `ex/svc/r0..r2` 定位 -1。
+
+## 第二十层（2026-12-21 15:07 trace 15694，build 20261218j 复测）
+
+- 无闪退，SIGSYS 链式正常（`[SIGACT-CHAIN]` 272 条），活体流程同前，`EnvUnsafeQuit` 覆盖，正常 destroy。
+- **`[CAMTX]` 终于命中**：UTF-16 兜底搜索生效，抓到 `ICameraService` 与 `camera2.ICameraDeviceUser` 事务。
+  - Parcel 原始布局实证：请求缓冲区开头有 **12 字节前导**（probe hex `040000c2 ffffffff 54535953`），
+    之后才是 `int32 len + UTF-16 token + pad`，所以之前 base 0/4/8 的扫描全落空；`sz` 含前导。
+  - reply 缓冲区没有前导：`r0=0` = Status exception 0（成功），`r1` = 返回首字段
+    （如 `getNumberOfCameras` → `r1=2`，与 `probe jklive ids=2` 吻合）。
+  - **关键时间线**：每次 `setup17 enter` 之前总先出现两条事务 `ICameraService code=1`、`code=2`；
+    **`setup17 enter` 到 `ret=-1` 之间没有任何 binder 事务**（1ms 内直接返回），
+    即 `-1` 不是 binderservice 返回的，而是 native_setup 在本地逻辑里返回的
+    （对比 AOSP：`attributionSourceStateForJavaParcel` 失败返回 -EACCES；vivo 版改为 -1 或另有本地权限检查）。
+  - 事务码对照 AOSP main 的 ICameraService.aidl（1=getNumberOfCameras、2=getCameraInfo、3=connect、
+    4=connectDevice、5=addListener、6=getConcurrentCameraIds、10=getCameraCharacteristics）：
+    vivo 版整体有错位（`addListener` 对应 code=6、`getConcurrentCameraIds`=7、
+    `getCameraCharacteristics`=11、`connectDevice`=5），说明 vivo 在 aidl 里插了方法，
+    `code=2` 是 AOSP 里没有的 vivo 扩展方法，**每次 setup17 前都会被调用**。
+  - `connect`（code=3/4）只在 `#late` 自测 `Camera.open()` 时出现过一次（23.027，reply OK），
+    说明 native_setup 根本没走到 connect 就返回 -1。
+- 其它：`setup17` 的 `attr` Parcel 仍 `size=108 marshall-fail`，`fields i0=108 i1=pid i2=uid s1/s2 空`
+  （读出来像「前 4 字节是 108」，与 binder 请求的 12 字节前导又不是同一形态）。
+
+本次修改（build `20261218k`，纯诊断）：
+1. `CameraHook.cpp`：
+   - 相机事务日志加 `tid=`，并追加两条原始 hex 行（前 24 条相机事务）：
+     `[CAMTX] req ok= code= h=<前 150 字节>` 与 `[CAMTX] rsp sz= h=<前 64 字节>`，
+     直接解码请求实参（cameraId/rotationOverride/AttributionSourceState）和 reply Status；
+   - 新增 `cam_dump_native_parcel`：通过 `android.os.Parcel.mNativePtr(long)` 拿到 libbinder
+     `Parcel*`，用已解析的 `data/dataSize/dataPosition` 打印 Java attr Parcel 的原始字节
+     （`[CAM1] setup17 attrRaw native pos= sz= h=`），用来判断 attribution 是否写坏导致 native 读失败；
+2. `CrashFileReporter.java` / `SelfGuardHook.cpp`：版本标记 → `20261218k (sigsys-chain; camtx-hex)`。
+
+下次复测看：
+- `attrRaw` 的 `h=`：AttributionSourceState 的 pid/uid/pkg/tag 是否完整、有没有前导错位；
+- 相机事务 `req/rsp` hex：确认 `code=2` 到底是什么方法、reply 是否真有 `EX_SERVICE_SPECIFIC`；
+- 若 setup17 内依旧零 binder：`-1` 只能是本地逻辑（attr 解析 / 权限校验 / compat 校验），
+  下一步直接在 native_setup 入口用 hexdump 对比「我们产出的 attr」与「AOSP 期望格式」。

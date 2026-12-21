@@ -771,7 +771,7 @@ static void install_self_guard_hooks() {
             pthread_detach(hb);
         }
     }
-    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218j (sigsys-chain + camtx-bp2)");
+    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218k (sigsys-chain + camtx-hex)");
     LOGW("SelfGuard hooks installed");
 }
 
