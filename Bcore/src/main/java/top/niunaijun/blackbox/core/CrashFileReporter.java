@@ -69,7 +69,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] CrashFileReporter installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261218l (sigsys-chain; in17-binder)");
+        write(ts() + " [VER] perm-loc-fix=20261218m (sigsys-chain; exit-probe)");
         flushPre();
         // SelfGuard：拦截加固壳自杀（爱加密 drisk 等 kill(self) 行为）+ 检测线程识别
         try {
@@ -102,6 +102,10 @@ public final class CrashFileReporter {
                         "Android/data/top.niunaijun.blackbox/files");
             }
             startNativeLogMirror(new java.io.File(new java.io.File(base, "logs"), "native_log.txt"));
+        } catch (Throwable ignored) {
+        }
+        try {
+            startMainHangWatchdog();
         } catch (Throwable ignored) {
         }
         startLogcatFeeder();
@@ -173,7 +177,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] server-trace installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261218l (sigsys-chain; in17-binder)");
+        write(ts() + " [VER] perm-loc-fix=20261218m (sigsys-chain; exit-probe)");
         flushPre();
     }
 
@@ -415,7 +419,8 @@ public final class CrashFileReporter {
                         String chunk = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
                         for (String ln : chunk.split("\n")) {
                             if (ln.contains("[SIGNAL") || ln.contains("[SELF-KILL")
-                                    || ln.contains("[SIGACT")) {
+                                    || ln.contains("[SIGACT") || ln.contains("[SYSCALL")
+                                    || ln.contains("[ALIVE") || ln.contains("[EXIT")) {
                                 write(ts() + " [NLOG] " + ln);
                                 total++;
                                 if (total >= 400) {
@@ -430,6 +435,75 @@ public final class CrashFileReporter {
                 }
             }
         }, "bb-natlog-tail");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * 20261218m: 主线程卡死看门狗。上一轮 trace 显示 CmftLiveMainActivity.onCreate 末尾
+     * 停在 com.ijm.detect.drisk.unexp.NativeToolH#ncrs（爱加密风控 native）约 4.7s 后
+     * 进程静默消失，怀疑卡死触发系统 ANR 强杀或 SDK 自杀。这里每 500ms 采样主线程栈，
+     * 同一栈顶持续 >=3s 且不是 Looper 空闲轮询时写 [HANG]（每秒一条，上限 60）。
+     */
+    private static volatile boolean sMainWdStarted;
+
+    private static void startMainHangWatchdog() {
+        if (sMainWdStarted) {
+            return;
+        }
+        sMainWdStarted = true;
+        final long start = android.os.SystemClock.elapsedRealtime();
+        Thread t = new Thread(() -> {
+            String lastTop = "";
+            long since = 0;
+            long lastNote = 0;
+            int notes = 0;
+            while (notes < 60) {
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException ignored) {
+                }
+                try {
+                    android.os.Looper lp = android.os.Looper.getMainLooper();
+                    if (lp == null) continue;
+                    Thread main = lp.getThread();
+                    if (main == null) continue;
+                    StackTraceElement[] st = main.getStackTrace();
+                    if (st == null || st.length == 0) continue;
+                    String topCls = st[0].getClassName();
+                    String topM = st[0].getMethodName();
+                    String top = topCls + "#" + topM + ":" + st[0].getLineNumber();
+                    boolean idle = topM.equals("nativePollOnce")
+                            || (topCls.equals("android.os.Looper") && topM.equals("loop"))
+                            || (topCls.equals("android.os.MessageQueue") && topM.equals("next"));
+                    if (idle) {
+                        lastTop = "";
+                        continue;
+                    }
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (!top.equals(lastTop)) {
+                        lastTop = top;
+                        since = now;
+                        lastNote = 0;
+                        continue;
+                    }
+                    if (now - since >= 3000 && (lastNote == 0 || now - lastNote >= 1000)) {
+                        lastNote = now;
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < st.length && i < 8 && sb.length() < 320; i++) {
+                            if (i > 0) sb.append(" <- ");
+                            sb.append(st[i].getClassName()).append('#')
+                                    .append(st[i].getMethodName()).append(':')
+                                    .append(st[i].getLineNumber());
+                        }
+                        write(ts() + " [HANG] +" + (now - start) + "ms held=" + (now - since)
+                                + "ms top=" + top + " | " + sb);
+                        notes++;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "bb-main-wd");
         t.setDaemon(true);
         t.start();
     }

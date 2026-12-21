@@ -151,6 +151,8 @@ static int (*orig_tgkill)(pid_t, pid_t, int) = nullptr;
 static void (*orig_abort)(void) = nullptr;
 static void (*orig_exit)(int) = nullptr;
 static void (*orig__exit)(int) = nullptr;
+static void (*orig__Exit)(int) = nullptr;
+static long (*orig_syscall)(long, ...) = nullptr;
 static int (*orig_pthread_create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) = nullptr;
 
 static int my_kill(pid_t pid, int sig) {
@@ -179,13 +181,32 @@ static void my_abort(void) {
 }
 
 static void my_exit(int code) {
-    sg_log("[SELF-KILL] exit(%d) observed, forwarding", code);
+    sg_log("[SELF-KILL] exit(%d) observed caller=%p, forwarding", code, __builtin_return_address(0));
+    log_backtrace("exit");
     if (orig_exit != nullptr) orig_exit(code);
 }
 
 static void my__exit(int code) {
-    sg_log("[SELF-KILL] _exit(%d) observed, forwarding", code);
+    sg_log("[SELF-KILL] _exit(%d) observed caller=%p, forwarding", code, __builtin_return_address(0));
+    log_backtrace("_exit");
     if (orig__exit != nullptr) orig__exit(code);
+}
+
+static void my__Exit(int code) {
+    sg_log("[SELF-KILL] _Exit(%d) observed caller=%p, forwarding", code, __builtin_return_address(0));
+    log_backtrace("_Exit");
+    if (orig__Exit != nullptr) orig__Exit(code);
+}
+
+// 20261218m: 裸 syscall() 自杀路径（爱加密壳绕过 libc exit 包装直接 syscall(94)）。
+// 只记录不改变语义；真正的 inline svc 仍抓不到（那需要 seccomp 拦 exit_group，会误伤子进程）。
+static long my_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    if (nr == __NR_exit || nr == __NR_exit_group || nr == __NR_kill || nr == __NR_tkill
+        || nr == __NR_tgkill) {
+        sg_log_raw("[SYSCALL] nr=%ld a0=%ld a1=%ld a2=%ld tid=%d caller=%p",
+                   nr, a0, a1, a2, (int) syscall(__NR_gettid), __builtin_return_address(0));
+    }
+    return orig_syscall != nullptr ? orig_syscall(nr, a0, a1, a2, a3, a4, a5) : -1;
 }
 
 // 爱加密壳的"处决线程"（实测 libexec.so+0x6a6b8 线程在检测后调用 kill/brk 自杀）。
@@ -729,13 +750,14 @@ static int my_sigaction(int signum, const struct sigaction *act, struct sigactio
     return orig_sigaction != nullptr ? orig_sigaction(signum, act, oldact) : -1;
 }
 
-static void hook_fn(void *target, void *replace, void **orig, const char *name) {
+static int hook_fn(void *target, void *replace, void **orig, const char *name) {
     if (target == nullptr) {
         LOGW("symbol %s not found", name);
-        return;
+        return -2;
     }
     int r = DobbyHook(target, replace, orig);
     LOGW("hook %s -> %s", name, r == 0 ? "ok" : "FAIL");
+    return r;
 }
 
 static void install_self_guard_hooks() {
@@ -745,11 +767,15 @@ static void install_self_guard_hooks() {
     void *libc = xdl_open("libc.so", XDL_DEFAULT);
     if (libc == nullptr) libc = xdl_open("libbionic.so", XDL_DEFAULT);
     if (libc != nullptr) {
-        hook_fn(xdl_sym(libc, "kill", nullptr), (void *) my_kill, (void **) &orig_kill, "kill");
-        hook_fn(xdl_sym(libc, "tgkill", nullptr), (void *) my_tgkill, (void **) &orig_tgkill, "tgkill");
-        hook_fn(xdl_sym(libc, "abort", nullptr), (void *) my_abort, (void **) &orig_abort, "abort");
-        hook_fn(xdl_sym(libc, "exit", nullptr), (void *) my_exit, (void **) &orig_exit, "exit");
-        hook_fn(xdl_sym(libc, "_exit", nullptr), (void *) my__exit, (void **) &orig__exit, "_exit");
+        int rk = hook_fn(xdl_sym(libc, "kill", nullptr), (void *) my_kill, (void **) &orig_kill, "kill");
+        int rt = hook_fn(xdl_sym(libc, "tgkill", nullptr), (void *) my_tgkill, (void **) &orig_tgkill, "tgkill");
+        int ra = hook_fn(xdl_sym(libc, "abort", nullptr), (void *) my_abort, (void **) &orig_abort, "abort");
+        int re = hook_fn(xdl_sym(libc, "exit", nullptr), (void *) my_exit, (void **) &orig_exit, "exit");
+        int rx = hook_fn(xdl_sym(libc, "_exit", nullptr), (void *) my__exit, (void **) &orig__exit, "_exit");
+        int rX = hook_fn(xdl_sym(libc, "_Exit", nullptr), (void *) my__Exit, (void **) &orig__Exit, "_Exit");
+        int rs = hook_fn(xdl_sym(libc, "syscall", nullptr), (void *) my_syscall, (void **) &orig_syscall, "syscall");
+        sg_log("[NATIVE] [BOOT] libc hooks kill=%d tgkill=%d abort=%d exit=%d _exit=%d _Exit=%d syscall=%d",
+               rk, rt, ra, re, rx, rX, rs);
     } else {
         LOGW("libc not found via xdl");
     }
@@ -771,7 +797,7 @@ static void install_self_guard_hooks() {
             pthread_detach(hb);
         }
     }
-    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218l (sigsys-chain + in17-binder)");
+    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218m (sigsys-chain + exit-probe)");
     LOGW("SelfGuard hooks installed");
 }
 

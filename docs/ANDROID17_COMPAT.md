@@ -859,3 +859,37 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 - `[CAMTX] in17#...` 有没有：有 → 看 token 是哪个 vivo/系统服务、reply 的 ex/svc，基本就是 -1 的出处；
 - 一条都没有 → `-1` 是 `native_setup`/`Camera::connect` 内纯本地分支（不碰 binder），
   下一步考虑在 setup17 入口直接构造/对比 AOSP 期望的 attr 格式，或从 `libcamera_client.so` 反查 connect 调用点。
+
+## 第二十二层（2026-12-21 16:34 trace 21869，build 20261218l 复测）
+
+- 本次**未走到相机**：`[CAMTX] in17#...` 没机会出现（没有 `setup17 enter`）。
+- 时间线（trace 21869，pid=21869）：
+  - 16:35:14.042-14.105 LoadingActivity 里 `[CAM] probe jklive` → Camera2 `ICameraService`
+    `code=12/13/6/7` 全部 `ex=0`，`ids=2` 正常；
+  - 16:35:14.208 `CmftLiveMainActivity` create，onCreate 一路正常执行到 14.375 的
+    `onCreate:691 -> com.ijm.detect.drisk.unexp.NativeToolH#ncrs`（爱加密风控 native）；
+  - 之后主线程 [FT] 采样停在 `NativeToolH#ncrs` 不再变化，约 **4.7s 后 16:35:19.078 进程静默消失**；
+  - 期间无 `[SIGNAL]`、无 `[SIGSYS] unexpected`、无 `[SELF-KILL]`、无 `[CRASH]`/`[SHUTDOWN]`，
+    `[SIGACT-BLOCK]` 只有 Bugly 5 条；server 进程 20630 的 LOC 投递也在 19.087 同步停止
+    （guest 死掉后 listener 消失）。
+- 结论：这次不是信号崩溃，是**静默终止**（raw exit_group / _exit 或外部 SIGKILL）。
+  上一轮成功跑（trace 18287）create→resume 间隔约 4.4s，本次 ncrs 卡了约 4.7s 后进程直接没了，
+  疑似爱加密风控 native 直接自杀（绕过 libc 包装或外部强杀）。
+
+本次修改（build `20261218m`，纯诊断）：
+1. `SelfGuardHook.cpp`：
+   - 新增 `_Exit` 钩子（`my__Exit`），`exit/_exit/_Exit/abort` 日志加 `caller=` + 调用栈；
+   - 新增 libc `syscall` 钩子（`my_syscall`）：nr 为 exit(93)/exit_group(94)/kill(129)/
+     tkill(130)/tgkill(131) 时记 `[SYSCALL] nr= a0= a1= a2= tid= caller=`（只记不改语义）；
+   - 钩子安装结果用 `sg_log` 落到 trace：`[BOOT] libc hooks kill=.. exit=.. _exit=.. _Exit=.. syscall=..`，
+     确认 Dobby 钩子到底有没有装上（以前只有 logcat）。
+2. `CrashFileReporter.java`：
+   - `startNativeLogMirror` 过滤条件增加 `[ALIVE`、`[SYSCALL`、`[EXIT`（心跳与裸 syscall 都能进 trace）；
+   - 新增主线程卡死看门狗 `bb-main-wd`：每 500ms 采样主线程栈，同一栈顶（排除 Looper 空闲轮询）
+     持续 ≥3s 时每秒写一条 `[HANG] +Xms held=Yms top=... | 帧链`，上限 60 条；
+   - 版本标记 → `20261218m (sigsys-chain; exit-probe)`。
+
+下次复测看：
+- `[HANG]` 是否出现、`held` 多少：若 main 在 `NativeToolH#ncrs` 卡 ≥3s 后进程消失，基本坐实 ANR/风控；
+- `[BOOT] libc hooks ...` 里各钩子是否 ok（尤其 exit/_exit/_Exit/syscall）；
+- 有没有 `[NLOG] [SELF-KILL]`/`[SYSCALL]`/`[EXIT`：有 → 直接拿到自杀调用栈；没有且心跳停 → 外部 SIGKILL。
