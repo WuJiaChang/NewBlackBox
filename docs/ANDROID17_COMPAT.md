@@ -524,3 +524,53 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
   `-22 (EINVAL)` → id/参数问题；若无 `[CAM1]` 行看 `native_setup hook FAILED` + `camenv methods` 签名；
 - `[CAM2:guest]` 若 `openCamera FAIL`/`onError` 而 `[CAM2:host]` 成功 → guest 归属（AttributionSource uid/pkg）被拒；
 - `camenv appCtx attr=...` 的 uid/pkg 展开与 `at currentOpPackageName=`。
+
+### 第十四层日志判读结论（2026-12-21 09:52，trace 20950，server 19748/24214，build 20261218d）
+
+- 本次同样**无闪退**：无 `[SIGNAL]`、无 debuggerd，进程活到 09:52:52 用户手动退出；
+  信号处理器仍被多方覆盖并重装（`libijmDataEncryption.so+0x5f168`、`libijmdetect-drisk.so+0x71400`、
+  `libBugly_Native.so+0x860c`）。
+- 活体仍是同一条失败链（2 次尝试 09:52:38 / 09:52:48）：
+  `CmftLiveMainActivity` resume 后 ~140ms，GLThread `CameraHelper#startPreview:140` →
+  `finish(CaptureErrorQuit)`；`onStop` 中 `ijiami_cmftlive.NCall#IV` 再 finish 覆盖为 `EnvUnsafeQuit`。
+- 关键新证据：
+  - **CameraHook 没装上**：`[CAM1] native_setup hook FAILED sig=(Object,int,int,String)I`，
+    同时 `NativeCore: get method id fail: android/hardware/Camera native_setup`。
+  - `camenv methods` 给出 API 37 实际签名：
+    `native_setup(java.lang.Object,int,android.content.res.CameraCompatibilityInfo,boolean,android.os.Parcel,int)int`，
+    且 `open(int,android.content.Context,android.content.res.CameraCompatibilityInfo)` 存在
+    （旧 `open(int,Context,int)` 不存在，上次 `#hostctx` NoSuchMethodException 的原因）。
+  - **Camera2 双上下文都成功**：`[CAM2:host] onOpened id=0` 与 `[CAM2:guest] onOpened id=0`，
+    各自 `getCameraCharacteristics`/`setVersionName`/`connectDevice` 都走通 →
+    相机硬件、服务、宿主权限、guest 上下文 Attr 归属均正常，排除权限被拒。
+  - Camera1 `open(0)/open(1)` 两轮 + `#late` 仍全部 `RuntimeException: Unknown camera error`，
+    且 `camenv` 的 `Uid=10031`、`myUid=10001`、`attr={uid=10031 pkg=top.niunaijun.blackbox}` 一致。
+- AOSP 17 源码对照（Camera.java / android_hardware_Camera.cpp）：
+  - `Camera.open(id)` 取 `ActivityThread.currentApplication().getApplicationContext()`，
+    把 `context.getAttributionSource().asScopedParcelState()` 的 Parcel 传给 native_setup；
+  - native 返回值：Parcel 解析失败或 `Camera::connect` 返回 null → `-EACCES`；
+    `camera->getStatus() != NO_ERROR` → `NO_INIT(=19)`；`getCameraInfo`/`sendCommand` 失败 → 对应负 rc；
+  - Java 只把 `-EACCES`/`-ENODEV` 映射成具体文案，其余一律 `"Unknown camera error"`。
+    所以要定位必须拿到 native_setup 的真实返回值（+19 = NO_INIT 等）。
+
+本次修改（build `20261218e`，纯诊断）：
+1. `CameraHook.cpp`：按 API 37 真签名
+   `(Ljava/lang/Object;ILandroid/content/res/CameraCompatibilityInfo;ZLandroid/os/Parcel;I)I`
+   安装钩子（旧签名保留为兜底）；记录 `[CAM1] setup17 enter id= compatObj= forceSlow= policy= uid/euid/pid/tid`、
+   `setup17 compat=<toString>`、`setup17 attr parcel size= pos= len= hex=<前96字节>`、
+   `setup17 id=... -> ret=<int>`（orig 抛异常也会记录并清掉）。
+2. `IActivityClientProxy`：
+   - 相机自测加单航班（`AtomicBoolean`），避免两次 CaptureErrorQuit 并发刷两套日志；
+   - `#hostctx` 改为反射 `open(int, Context, CameraCompatibilityInfo)`（默认构造可用时）；
+   - `camenv methods` 增加 `static` 修饰符；新增 `camenv compat` 打印 `CameraCompatibilityInfo` 构造器/方法。
+3. `CrashFileReporter`：版本标记 → `20261218e (cam1-setup17-attr; hostctx-open)`。
+
+下次复测看：
+- `[CAM1] hook setup17 installed` 是否出现（不再 FAILED）；
+- `[CAM1] setup17 id=0 ... -> ret=<X>`：
+  `-13(-EACCES)` → 归属/Parcel/connect 被拒；`19(NO_INIT)` → connect 成功但 status 非 0；
+  其他负值 = `getCameraInfo`/`sendCommand` 的 rc；
+- `setup17 attr parcel ... hex=` 前 12 字节解：`int version, int uid, int pid, int len+UTF16 pkg`，
+  核对 uid/pkg 是否与 `Uid=10031 / top.niunaijun.blackbox` 一致；
+- `setup17 compat=<toString>` 看 `CameraCompatibilityInfo` 携带的 rotation/display 信息是否异常；
+- `#hostctx open(0,hostCtx)` 成败与 `camenv compat` 构造器列表。

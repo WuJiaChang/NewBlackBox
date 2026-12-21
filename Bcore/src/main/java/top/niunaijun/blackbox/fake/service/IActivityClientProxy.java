@@ -24,6 +24,8 @@ public class IActivityClientProxy extends ClassInvocationStub {
     public static final String TAG = "IActivityClientProxy";
     private final Object who;
     private static volatile IActivityClientProxy sLast;
+    private static final java.util.concurrent.atomic.AtomicBoolean sCamTestRunning =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public IActivityClientProxy(Object who) {
         this.who = who;
@@ -232,6 +234,18 @@ public class IActivityClientProxy extends ClassInvocationStub {
      *  - Camera2 的 error code / CameraAccessException reason 给出具体原因（in use / disabled / permission）。
      */
     private static void cameraSelfTest(String why) {
+        if (!sCamTestRunning.compareAndSet(false, true)) {
+            note("aclient camselftest skip(running) why=" + why);
+            return;
+        }
+        try {
+            runCameraSelfTest(why);
+        } finally {
+            sCamTestRunning.set(false);
+        }
+    }
+
+    private static void runCameraSelfTest(String why) {
         try {
             Thread.sleep(1500);
         } catch (Throwable ignored) {
@@ -277,6 +291,42 @@ public class IActivityClientProxy extends ClassInvocationStub {
             }
         } catch (Throwable t) {
             note("aclient camselftest#late open FAIL " + t.getClass().getName() + ": " + t.getMessage());
+        }
+        // 20261218e: API 37 的 open 签名是 open(int, Context, CameraCompatibilityInfo)，
+        // 用宿主上下文再试一次，区分 guest 上下文 Attr 归属与宿主身份问题。
+        try {
+            android.content.Context hostCtx = top.niunaijun.blackbox.BlackBoxCore.get().getContext();
+            if (hostCtx != null) {
+                Class<?> camCls = Class.forName("android.hardware.Camera");
+                Class<?> compatCls = Class.forName("android.content.res.CameraCompatibilityInfo");
+                Object compat = null;
+                try {
+                    java.lang.reflect.Constructor<?> c0 = compatCls.getDeclaredConstructor();
+                    c0.setAccessible(true);
+                    compat = c0.newInstance();
+                } catch (Throwable t) {
+                    note("aclient camselftest#hostctx compat-ctor-EX " + t);
+                }
+                java.lang.reflect.Method m = camCls.getMethod("open", int.class,
+                        android.content.Context.class, compatCls);
+                Object c = m.invoke(null, 0, hostCtx, compat);
+                note("aclient camselftest#hostctx open(0,hostCtx) OK " + c);
+                try {
+                    if (c != null) {
+                        c.getClass().getMethod("release").invoke(c);
+                    }
+                } catch (Throwable ignored) {
+                }
+            } else {
+                note("aclient camselftest#hostctx hostCtx=null");
+            }
+        } catch (Throwable t) {
+            Throwable root = t;
+            while (root.getCause() != null && root.getCause() != root) {
+                root = root.getCause();
+            }
+            note("aclient camselftest#hostctx open FAIL " + t.getClass().getName() + ": "
+                    + t.getMessage() + " root=" + root.getClass().getName() + ": " + root.getMessage());
         }
         try {
             Thread.sleep(400);
@@ -356,6 +406,9 @@ public class IActivityClientProxy extends ClassInvocationStub {
                 if (sb.length() > 0) {
                     sb.append(" | ");
                 }
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                    sb.append("static ");
+                }
                 sb.append(n).append('(');
                 Class<?>[] ps = m.getParameterTypes();
                 for (int i = 0; i < ps.length; i++) {
@@ -367,9 +420,50 @@ public class IActivityClientProxy extends ClassInvocationStub {
                 sb.append(')').append(m.getReturnType().getName());
             }
             String s = sb.toString();
-            note("aclient camenv methods " + (s.length() > 1200 ? s.substring(0, 1200) : s));
+            note("aclient camenv methods " + (s.length() > 1400 ? s.substring(0, 1400) : s));
+            dumpCamCompat();
         } catch (Throwable t) {
             note("aclient camenv methods-EX " + t);
+        }
+    }
+
+    /** 20261218e: 打印 CameraCompatibilityInfo 的构造器/方法，供 #hostctx 反射调用与解读 native_setup 第三参。 */
+    private static void dumpCamCompat() {
+        try {
+            Class<?> cc = Class.forName("android.content.res.CameraCompatibilityInfo");
+            StringBuilder sb = new StringBuilder();
+            for (java.lang.reflect.Constructor<?> c : cc.getDeclaredConstructors()) {
+                if (sb.length() > 0) {
+                    sb.append(" | ");
+                }
+                sb.append("ctor(");
+                Class<?>[] ps = c.getParameterTypes();
+                for (int i = 0; i < ps.length; i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    sb.append(ps[i].getName());
+                }
+                sb.append(')');
+            }
+            for (java.lang.reflect.Method m : cc.getDeclaredMethods()) {
+                if (sb.length() > 0) {
+                    sb.append(" | ");
+                }
+                sb.append(m.getName()).append('(');
+                Class<?>[] ps = m.getParameterTypes();
+                for (int i = 0; i < ps.length; i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    sb.append(ps[i].getName());
+                }
+                sb.append(')').append(m.getReturnType().getName());
+            }
+            String s = sb.toString();
+            note("aclient camenv compat " + (s.length() > 900 ? s.substring(0, 900) : s));
+        } catch (Throwable t) {
+            note("aclient camenv compat-EX " + t);
         }
     }
 
