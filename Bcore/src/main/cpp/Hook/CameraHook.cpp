@@ -342,31 +342,83 @@ static int32_t tx_read_i32(const uint8_t *raw, size_t sz, size_t off) {
     return v;
 }
 
-// 扫 Parcel 原始数据里的 UTF-16 interface token。注意 Android 17 的 Parcel 缓冲区
-// 开头多了一个 int32 头（=dataSize），所以 base 从 0 试到 8。
+static thread_local char g_tx_dbg[220];   // 本线程最近一次 tx_scan 的诊断串（sz + 前 40 字节 hex）
+
+// 兜底：不管什么头部布局，直接在原始数据里按 UTF-16 搜 "ICamera"，
+// 再从命中点向两侧扩展出整个可打印 ASCII token。
+static bool tx_find_camera_utf16(const uint8_t *raw, size_t sz, char *token, int cap,
+                                 size_t *argOffOut) {
+    static const char pat[] = "ICamera";
+    size_t limit = sz < 8192 ? sz : 8192;
+    for (size_t off = 0; off + 14 <= limit; off += 2) {
+        bool hit = true;
+        for (int k = 0; k < 7; k++) {
+            if (raw[off + k * 2] != (uint8_t) pat[k] || raw[off + k * 2 + 1] != 0) {
+                hit = false;
+                break;
+            }
+        }
+        if (!hit) continue;
+        size_t st = off;
+        while (st >= 2 && off - st < 200) {
+            uint8_t c0 = raw[st - 2], c1 = raw[st - 1];
+            if (c1 != 0 || c0 < 32 || c0 > 126) break;
+            st -= 2;
+        }
+        size_t en = off + 14;
+        while (en + 2 <= limit && en - st < 200) {
+            uint8_t c0 = raw[en], c1 = raw[en + 1];
+            if (c1 != 0 || c0 < 32 || c0 > 126) break;
+            en += 2;
+        }
+        int len = (int) ((en - st) / 2);
+        int j = 0;
+        for (int i = 0; i < len && j < cap - 1; i++) token[j++] = (char) raw[st + i * 2];
+        token[j] = 0;
+        if (st >= 4 && tx_read_i32(raw, sz, st - 4) == len) {
+            *argOffOut = st + (((size_t) len * 2 + 3) & ~(size_t) 3);
+        }
+        return true;
+    }
+    return false;
+}
+
+// 扫 Parcel 原始数据里的 UTF-16 interface token。Android 17 的 Parcel 缓冲区开头
+// 似乎还有附加头（Java 侧 readInt@0 读出的是 dataSize），所以 base 从 0 试到 8，
+// 并且不再限定 token 首字母；同时记录 sz+hex 供下轮判读真实布局。
 static void tx_scan(const void *data, char *token, int cap, size_t *argOffOut) {
     token[0] = 0;
     *argOffOut = 0;
+    g_tx_dbg[0] = 0;
     if (g_parcel_data == nullptr || g_parcel_pos == nullptr || g_parcel_size == nullptr
         || g_parcel_setpos == nullptr || data == nullptr) {
+        snprintf(g_tx_dbg, sizeof(g_tx_dbg), "nofn data=%p", data);
         return;
     }
     size_t save = g_parcel_pos(data);
     g_parcel_setpos(data, 0);
     const uint8_t *raw = g_parcel_data(data);
     size_t sz = g_parcel_size(data);
+    int p = snprintf(g_tx_dbg, sizeof(g_tx_dbg), "raw=%d sz=%d h=",
+                     raw != nullptr ? 1 : 0, (int) sz);
     if (raw != nullptr) {
-        for (int base = 0; base <= 8; base += 4) {
+        static const char *hd = "0123456789abcdef";
+        size_t n = sz < 40 ? sz : 40;
+        for (size_t i = 0; i < n && p < (int) sizeof(g_tx_dbg) - 3; i++) {
+            g_tx_dbg[p++] = hd[raw[i] >> 4];
+            g_tx_dbg[p++] = hd[raw[i] & 0xf];
+        }
+        g_tx_dbg[p] = 0;
+        for (int base = 0; base <= 8 && token[0] == 0; base += 4) {
             if ((size_t) base + 4 > sz) break;
             int32_t len = tx_read_i32(raw, sz, (size_t) base);
             if (len < 4 || len > 96) continue;
             if ((size_t) base + 4 + (size_t) len * 2 > sz) continue;
-            const uint8_t *p = raw + base + 4;
-            if (p[0] != 'a' || p[1] != 0) continue;
+            const uint8_t *q = raw + base + 4;
             int j = 0;
             bool ok = true;
             for (int i = 0; i < len; i++) {
-                uint16_t c = (uint16_t) (p[i * 2] | (p[i * 2 + 1] << 8));
+                uint16_t c = (uint16_t) (q[i * 2] | (q[i * 2 + 1] << 8));
                 if (c < 32 || c > 126) { ok = false; break; }
                 if (j < cap - 1) token[j++] = (char) c;
             }
@@ -374,6 +426,14 @@ static void tx_scan(const void *data, char *token, int cap, size_t *argOffOut) {
             token[j] = 0;
             *argOffOut = (size_t) base + 4 + (((size_t) len * 2 + 3) & ~(size_t) 3);
             break;
+        }
+        if (token[0] == 0) {
+            char tmp[120];
+            size_t ao = 0;
+            if (tx_find_camera_utf16(raw, sz, tmp, (int) sizeof(tmp), &ao)) {
+                snprintf(token, cap, "%s", tmp);
+                *argOffOut = ao;
+            }
         }
     }
     g_parcel_setpos(data, save);
@@ -387,10 +447,10 @@ static void tx_after(int handle, uint32_t code, const void *data, void *reply,
     if (!cam) {
         int n = __sync_fetch_and_add(&g_tx_probes, 1);
         if (n < 6) {
-            char pbuf[240];
-            snprintf(pbuf, sizeof(pbuf), "[CAMTX] probe#%d/%d h=%d code=%u ret=%d tok=%.48s",
-                     n, total, handle, (unsigned) code, (int) ret,
-                     token[0] != 0 ? token : "-");
+            char pbuf[440];
+            snprintf(pbuf, sizeof(pbuf), "[CAMTX] probe#%d/%d code=%u ret=%d tok=%.48s %s",
+                     n, total, (unsigned) code, (int) ret,
+                     token[0] != 0 ? token : "-", g_tx_dbg);
             cam_note_any(pbuf);
         }
         return;

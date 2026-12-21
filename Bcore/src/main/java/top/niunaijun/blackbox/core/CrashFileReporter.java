@@ -69,7 +69,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] CrashFileReporter installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261218i (sigsys-chain; camtx-bp)");
+        write(ts() + " [VER] perm-loc-fix=20261218j (sigsys-chain; camtx-bp2)");
         flushPre();
         // SelfGuard：拦截加固壳自杀（爱加密 drisk 等 kill(self) 行为）+ 检测线程识别
         try {
@@ -173,7 +173,7 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] server-trace installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261218i (sigsys-chain; camtx-bp)");
+        write(ts() + " [VER] perm-loc-fix=20261218j (sigsys-chain; camtx-bp2)");
         flushPre();
     }
 

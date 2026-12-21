@@ -756,3 +756,29 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
   `/proc/self/maps` 直接定位 `libcamera_client` 内 `transact` 调用点）；有 = 看 `tok=` 真实文本
   是否含 `ICamera`（若不含，说明 token 形态与预期不同）；
 - `[CAMTX] ... ICamera*` 的 `code= ret= ex= svc= r0..r2`：定位返回 -1 的那次事务。
+
+## 第十九层（2026-12-21 14:54 trace 1909，build 20261218i 复测）
+
+- **无闪退**，SIGSYS 链式继续稳定（`[SIGACT-CHAIN]` 4 条、`[SIGACT-BLOCK]` 5 条均为第三方普通信号，
+  无 `SIGNAL`/`SIGSYS unexpected`）；活体流程同前，`EnvUnsafeQuit` 覆盖，正常 destroy。
+  本次宿主/访客 uid=10207（重装后新分配的包 uid）。
+- **`BpBinder::transact` 钩子确认在跑**：`[CAMTX] hooks ipc=0(addr=0x70b1772838) bp=0(addr=0x70b17a2574)`
+  之后出现 6 条 `probe`（code=104/114/290/4/4/1599098439），说明事务确实经过 BpBinder。
+- **但 `tok=-`**：6 条 probe 一个 token 都没解出来（相机事务因此全被漏掉，仍无 `[CAMTX] ... ICamera`）。
+  两种可能：① `Parcel::data/dataSize/dataPosition` 符号调用结果不对（data() 为 null / size=0），
+  ② Android 17 Parcel 原始缓冲区布局不是「前导 4/8 字节长度 + UTF-16」。本轮没打原始字节，只能猜。
+- Camera1 不变：`setup17` 全 `ret=-1`，`compat=null` 仍 `-22`；`attr` 依旧 `size=108 marshall-fail`。
+
+本次修改（build `20261218j`，纯诊断）：
+1. `CameraHook.cpp`：
+   - probe 日志增加 `raw/sz/h=<前 40 字节 hex>`（`g_tx_dbg`，thread_local），直接把 Parcel 原始布局摊开；
+   - token 扫描放宽：不再限定首字母 `a`，只要求整段 UTF-16 可打印 ASCII；
+   - 新增兜底 `tx_find_camera_utf16`：无视头部布局，按 UTF-16 全量搜 `"ICamera"` 并向两侧扩展出
+     完整 token，命中即判定相机事务（`argOff` 仅在起始处前 4 字节等于长度时才回填）；
+   - probe 日志格式改 `[CAMTX] probe#n/total code= ret= tok= <dbg>`。
+2. `CrashFileReporter.java` / `SelfGuardHook.cpp`：版本标记 → `20261218j (sigsys-chain; camtx-bp2)`。
+
+下次复测看：
+- probe 的 `raw=? sz=? h=`：`raw=0` 或 `sz=0` = 符号调用姿势不对（需换 `Parcel::data()` 的
+  this 偏移或改用 `setDataPosition`+Java Parcel 反射）；`h=` 能直接看出头有多长；
+- 有没有 `[CAMTX] ICamera...` 命中（兜底搜索生效的话必中），再看 `ex/svc/r0..r2` 定位 -1。
