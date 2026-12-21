@@ -664,3 +664,57 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
   说明只是 trace 写入停了、进程没死；若同时断，看断点前最后一条是 `[SIGACT-SEC]` 还是纯空白。
 - 还需要设备侧真正的崩溃 logcat（`adb logcat -b crash -d` 或 10:38:32~34 的全量 logcat），
   才能区分 SIGKILL(外部) 和 fatal signal。
+
+### 第十七层日志判读结论（2026-12-21 13:58，trace 16372，server 18360，build 20261218g）
+
+- 本次**没有闪退**：全程无 `[SIGNAL]`、无 `[SIGNAL-REARM]` 以外的异常、无 debuggerd；
+  trace 正常走到 13:59:42.848 `destroy HomeActivity` + `probe[destroy]`（用户手动退出）。
+  `[SIGACT-SEC]` 为 0：说明没有壳绕过 libc 直接发 `rt_sigaction` syscall（或 libc 钩子已先行拦截）。
+- 活体仍是老链路（13:59:31 起）：`CmftLiveMainActivity` resume 后 66ms
+  `Camera1 setup17 id=1 -> ret=-1` → `finish(CaptureErrorQuit)`；onStop 中
+  `ijiami_cmftlive.NCall#IV` 再 finish 成 `EnvUnsafeQuit`。
+- Camera1 细节（新）：
+  - `setup17 attr parcel size=108 pos=0 marshall-fail`；
+    `fields i0=108 i1=16372 i2=10069 s1= s2=` —— i1/i2 对应 pid/uid，i0 疑似 Parcel 长度头，
+    字段读取偏移不对导致 pkg 没读出来（Java 侧已知 `attr={uid=10069 pkg=top.niunaijun.blackbox}`）。
+  - `camenv`：`Uid=10069`、`myUid=10001`、`currentOpPackageName=top.niunaijun.blackbox`。
+  - 自测 `open(0)/open(1)` ×2 轮 + `#late` 仍全部 `ret=-1`；
+    `#hostctx` 尝试反射 `CameraCompatibilityInfo()` 无参构造 → NoSuchMethodException，
+    改传 null compat 得 `ret=-22`（BAD_VALUE）。
+  - Camera2 `[CAM2:host] onOpened id=0`、`[CAM2:guest] onOpened id=0` 均成功。
+  - 结论：`-1` 是 binder `Status` 的 serviceSpecificErrorCode（CameraBase::getCameraInfo
+    返回 `res.serviceSpecificErrorCode()`），但 AOSP main 的 CameraService::getCameraInfo
+    显式路径里没有 -1 分支，需要抓实际 binder 事务才能定位是哪个方法、哪种 Status。
+- **新副作用：SIGSYS 处理器拦截造成 libgui 刷屏**：
+  - 13:58:29.602~30.627 出现 120 条
+    `[SIGACT-BLOCK] sig=31 new=libgui.so+0x1b23d0 caller=libgui.so+0x1b1b7c flags=0x4`，
+    每约 8ms 一次（正好是帧周期），共撑爆约 120 行 trace。
+  - 原因：20261218f 把 SIGSYS 纳入 `guarded_sig`，libgui 每帧想装自己的 SIGSYS 处理器都被拒，
+    且 `oldact` 返回我们的 handler 导致它认为没装成功而重试。
+- Camera C++ 符号仍 `cxx sym NOTFOUND` ×4（`Camera::connect`/`getCameraInfo`）：
+  API 37 的 mangled 名与 AOSP main 不一致或被裁剪，不再依赖 dlsym。
+
+本次修改（build `20261218h`，纯诊断）：
+1. `SelfGuardHook.cpp`：
+   - SIGSYS 从 `guarded_sig` 移除，`my_sigaction` 对 SIGSYS 改为**链式托管**：
+     第三方 handler 存到 `g_sigsys_third`，内核里永远保持我们的 `sg_syscall_handler`；
+     `act==NULL` 查询返回第三方 handler，非 ours 安装返回 0 并把 `oldact` 填成上一个第三方
+     handler（修掉 libgui 每帧重试）；首次换 handler 记 `[SIGACT-CHAIN] sig=31 new=...`；
+   - `sg_syscall_handler` 只把 `si_code == SYS_SECCOMP` 当自家 seccomp trap；
+     其余 SIGSYS 转发给 `g_sigsys_third`，无则吞掉并记 `[SIGSYS] unexpected`；
+   - 看门狗不再巡检/重装 SIGSYS（内核 handler 已由钩子+seccomp 双重锁死）；
+   - `rev=20261218h (sigsys-chain + camtx-spy)`。
+2. `CameraHook.cpp`：新增 libbinder `IPCThreadState::transact` 挂钩（Dobby）：
+   - 通过 `Parcel::data/dataPosition/dataSize/setDataPosition` 读 interface token，
+     只记录 token 含 `"ICamera"` 的事务（ICameraService / ICamera / ICameraDeviceUser）；
+   - 解析 reply Parcel 开头 `Status::writeToParcel`：`exceptionCode`、`serviceSpecificErrorCode`、
+     原始 `r0/r1/r2`；记录 `[CAMTX] <iface> code= ret= a0= a1= a2= ex= svc= r0= r1= r2=`；
+   - 未装钩失败会记 `[CAMTX] ... NOTFOUND`；上限 240 条，带 thread_local 重入保护。
+3. `CrashFileReporter.java`：版本标记 → `20261218h (sigsys-chain; camtx-spy)`。
+
+下次复测看：
+- `[CAMTX]` 在 `setup17 enter` 到 `setup17 -> ret=-1` 之间的事务序列：
+  哪一个 `ICameraService` code 返回 `ex=-8 svc=...` 或 `ex=-1(EX_SECURITY)`；
+  以及 `getCameraInfo` 返回后是否还有 `ICamera` 的 `sendCommand`（disp=180 的情况）；
+- `[SIGACT-CHAIN]` 是否取代了那 120 条 `[SIGACT-BLOCK] sig=31`；
+- `[SIGSYS] unexpected` 是否出现（第三方 SIGSYS 被正确转交就不会有）。

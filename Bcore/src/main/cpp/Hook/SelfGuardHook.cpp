@@ -49,6 +49,10 @@ static int g_thread_log_count = 0;
 static int g_raw_log_fd = -1;
 
 // 异步信号安全日志：预开 fd + write()，禁止 malloc/JNI/锁（信号处理器专用）
+#ifndef SYS_SECCOMP
+#define SYS_SECCOMP 1
+#endif
+
 static void sg_log_raw(const char *fmt, ...) {
     if (__sync_add_and_fetch(&g_event_count, 1) > 400) return; // 防刷屏
     char buf[512];
@@ -329,6 +333,10 @@ static void install_signal_fallback() {
  *  2. 看门狗线程 100ms 巡检 6 路信号 + SIGSYS，兜住绕过 sigaction 符号的覆盖。
  */
 static void (*g_sigsys_handler)(int, siginfo_t *, void *) = nullptr;
+// 20261218h: 第三方（libgui 等）也要装 SIGSYS 处理器（每帧都试一次，之前被我们一律拦截
+// 导致刷屏 + 语义丢失）。改为不让它换掉我们的内核处理器，而是把它的 handler 存下来，
+// 由 sg_syscall_handler 在非 seccomp trap 的 SIGSYS 上链式转发。
+static void (*volatile g_sigsys_third)(int, siginfo_t *, void *) = nullptr;
 static bool g_sig_guard_ready = false;
 
 static const char *handler_desc(void *p, char *buf, size_t cap) {
@@ -378,21 +386,8 @@ static void check_signal_handlers(const char *why) {
                why, sig, od, reinterpret_cast<void *>(cur.sa_sigaction), cur.sa_flags);
         rearm_one(sig);
     }
-    if (g_sigsys_handler != nullptr) {
-        struct sigaction cur;
-        memset(&cur, 0, sizeof(cur));
-        if (sigaction(SIGSYS, nullptr, &cur) == 0) {
-            bool ours = cur.sa_sigaction == g_sigsys_handler
-                        && (cur.sa_flags & SA_SIGINFO) != 0;
-            if (!ours) {
-                char od[192];
-                handler_desc(reinterpret_cast<void *>(cur.sa_sigaction), od, sizeof(od));
-                sg_log("[SIGNAL-REARM] why=%s sig=%d old=%s oldp=%p flags=0x%x",
-                       why, SIGSYS, od, reinterpret_cast<void *>(cur.sa_sigaction), cur.sa_flags);
-                rearm_one(SIGSYS);
-            }
-        }
-    }
+    // 20261218h: SIGSYS 的内核处理器只由本文件安装，第三方安装走 my_sigaction 链式保存，
+    // 不再由看门狗巡检/重装（旧逻辑会让 my_sigaction 查询返回第三方 handler 而每 100ms 误报）。
 }
 
 static void *sg_signal_watchdog(void *arg) {
@@ -468,6 +463,19 @@ static void sg_syscall_handler(int sig, siginfo_t *info, void *ucontext) {
     unsigned long *regs = &uc->uc_mcontext.arm_r0;
     unsigned long pc = uc->uc_mcontext.arm_pc;
 #endif
+    // 只把 SECCOMP_RET_TRAP 产生的 SIGSYS(32) 当自家信号处理；其余（kill(SIGSYS) 或
+    // 第三方自己触发的）转交给 g_sigsys_third 保存的第三方 handler。
+    bool from_seccomp = (info != nullptr && info->si_code == SYS_SECCOMP);
+    if (!from_seccomp) {
+        void (*third)(int, siginfo_t *, void *) = g_sigsys_third;
+        if (third != nullptr) {
+            third(sig, info, ucontext);
+            return;
+        }
+        sg_log_raw("[SIGSYS] unexpected sig=%d code=%d unclaimed, swallowed",
+                   sig, info != nullptr ? info->si_code : -999);
+        return;
+    }
     int sc_nr = info != nullptr ? info->si_syscall : -1;
     if (sc_nr == SG_NR_RT_SIGACTION) {
         // 20261218g: 内核层锁死致命信号的 rt_sigaction。壳若绕过 libc 符号钩子直接发
@@ -655,8 +663,7 @@ static void install_seccomp_guard() {}
 static int (*orig_sigaction)(int, const struct sigaction *, struct sigaction *) = nullptr;
 
 static bool guarded_sig(int s) {
-    return s == SIGSEGV || s == SIGABRT || s == SIGBUS || s == SIGILL || s == SIGFPE
-           || s == SIGSYS;
+    return s == SIGSEGV || s == SIGABRT || s == SIGBUS || s == SIGILL || s == SIGFPE;
 }
 
 static bool sigact_is_ours(int s, const struct sigaction *a) {
@@ -666,6 +673,44 @@ static bool sigact_is_ours(int s, const struct sigaction *a) {
 }
 
 static int my_sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
+    // 20261218h: SIGSYS 单独走链式：我们的内核处理器永远保持安装；第三方的 handler
+    // 记到 g_sigsys_third。查询时把第三方 handler 当旧值返回，避免调用方以为自己没装上
+    // 而每帧重试（libgui 之前 120 次/秒刷屏就是这么来的）。
+    if (g_sig_guard_ready && signum == SIGSYS) {
+        void (*prev)(int, siginfo_t *, void *) = g_sigsys_third;
+        if (act != nullptr) {
+            if (!sigact_is_ours(SIGSYS, act)) {
+                if (act->sa_handler == SIG_DFL || act->sa_handler == SIG_IGN) {
+                    g_sigsys_third = nullptr;
+                } else if ((act->sa_flags & SA_SIGINFO) != 0) {
+                    g_sigsys_third = act->sa_sigaction;
+                } else {
+                    g_sigsys_third = nullptr;
+                }
+                static void *volatile last_chain = nullptr;
+                void *cur = (void *) act->sa_handler;
+                if (cur != last_chain) {
+                    last_chain = cur;
+                    char nd[160];
+                    handler_desc(cur, nd, sizeof(nd));
+                    sg_log("[SIGACT-CHAIN] sig=31 new=%s (stored, ours kept)", nd);
+                }
+            } else if (orig_sigaction != nullptr) {
+                return orig_sigaction(signum, act, oldact);
+            }
+        }
+        if (oldact != nullptr) {
+            memset(oldact, 0, sizeof(*oldact));
+            if (prev != nullptr) {
+                oldact->sa_sigaction = prev;
+                oldact->sa_flags = SA_SIGINFO;
+            } else {
+                oldact->sa_handler = SIG_DFL;
+            }
+            sigemptyset(&oldact->sa_mask);
+        }
+        return 0;
+    }
     if (act != nullptr && g_sig_guard_ready && guarded_sig(signum)) {
         if (act->sa_handler != SIG_DFL && act->sa_handler != SIG_IGN
             && !sigact_is_ours(signum, act)) {
@@ -726,7 +771,7 @@ static void install_self_guard_hooks() {
             pthread_detach(hb);
         }
     }
-    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218g (sigact-seccomp + heartbeat + sigterm)");
+    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218h (sigsys-chain + camtx-spy)");
     LOGW("SelfGuard hooks installed");
 }
 
