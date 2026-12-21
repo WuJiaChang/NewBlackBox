@@ -106,6 +106,9 @@ static void cam_note_obj(JNIEnv *env, const char *tag, jobject obj) {
     env->DeleteLocalRef(c);
 }
 
+static void cam_note_parcel_fields(JNIEnv *env, const char *tag, jobject parcel, jclass pc,
+                                   jint origPos);
+
 // AttributionSourceState 以 Parcel 传给 native_setup；marshall() 只拷贝不改 dataPosition。
 // 打印前 96 字节 hex，大致布局：int version, int uid, int pid, writeString(pkg), writeString(tag) ...
 static void cam_note_parcel(JNIEnv *env, const char *tag, jobject parcel) {
