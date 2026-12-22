@@ -8,6 +8,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
 #include <android/log.h>
 #include "Dobby/dobby.h"
 #include "xdl.h"
@@ -223,6 +226,8 @@ static void cam_dump_native_parcel(JNIEnv *env, const char *tag, jobject jparcel
 // 必须在 setup17 钩子之前声明（tx_after 里也会用到）。
 static thread_local int g_in_setup17 = 0;
 static int g_in17_logs = 0;
+static bool g_cam_sym_scanned = false;
+static void cam_scan_camera_symbols();
 
 // ---------------------------------------------------------------- Android 17 (vivo API 37)
 // Java 侧实际签名（trace camenv methods 实测）：
@@ -239,6 +244,10 @@ HOOK_JNI(jint, camera_native_setup17, JNIEnv *env, jobject thiz, jobject camera_
     cam_note_obj(env, "setup17 compat", compatInfo);
     cam_note_parcel(env, "setup17 attr", attributionParcel);
     cam_dump_native_parcel(env, "setup17 attrRaw", attributionParcel);
+    if (!g_cam_sym_scanned) {
+        g_cam_sym_scanned = true;
+        cam_scan_camera_symbols();
+    }
     g_in_setup17++;
     jint ret = orig_camera_native_setup17(env, thiz, camera_this, cameraId, compatInfo,
                                           forceSlowJpeg, attributionParcel, devicePolicy);
@@ -677,6 +686,194 @@ static void init_cam_tx_spy() {
         cam_note_any(buf);
     }
     xdl_close(bl);
+}
+
+// ---------------------------------------------------------------- 20261218p: libcamera_client 符号探针
+// 20261218o 复测：Camera1 setup17 恒 ret=-1，但 setup17 窗口内零 binder 事务 → 失败在
+// libcamera_client.so 本地（Camera::connect 之前/内部早退），且旧版按猜的 mangled 名
+// xdl_sym 全部 NOTFOUND（vivo API 37 签名与 AOSP main 不同）。本版直接扫
+// libcamera_client.so 的 .dynsym，枚举名字含 Camera 且含 connect / getCameraInfo 的导出
+// 符号记 [CAM1] csym，并用 8 参通用 trampoline 挂钩，记录每次调用的参数/返回值
+// [CAM1] cxx connect-call ... in17=.. -> 0x..，确认 Camera::connect 到底有没有被调、返回什么。
+#if defined(__aarch64__)
+typedef uintptr_t (*CamGeneric8)(uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                 uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+struct CamProbeSlot {
+    char name[128];
+    void *addr;
+    CamGeneric8 orig;
+    int kind;
+};
+static CamProbeSlot g_probe_slots[6];
+static int g_probe_slot_cnt = 0;
+static int g_probe_calls = 0;
+
+static uintptr_t cam_probe_call(int slot, uintptr_t a0, uintptr_t a1, uintptr_t a2,
+                                uintptr_t a3, uintptr_t a4, uintptr_t a5,
+                                uintptr_t a6, uintptr_t a7) {
+    CamProbeSlot *s = &g_probe_slots[slot];
+    uintptr_t ret = 0;
+    if (s->orig != nullptr) {
+        ret = s->orig(a0, a1, a2, a3, a4, a5, a6, a7);
+    }
+    int n = __sync_add_and_fetch(&g_probe_calls, 1);
+    if (n <= 160) {
+        char buf[460];
+        snprintf(buf, sizeof(buf),
+                 "[CAM1] cxx %s-call#%d sym=%.72s a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx "
+                 "a4=0x%lx a5=0x%lx a6=0x%lx a7=0x%lx in17=%d -> 0x%lx",
+                 s->kind == 0 ? "connect" : "getinfo", n, s->name,
+                 (unsigned long) a0, (unsigned long) a1, (unsigned long) a2,
+                 (unsigned long) a3, (unsigned long) a4, (unsigned long) a5,
+                 (unsigned long) a6, (unsigned long) a7, g_in_setup17,
+                 (unsigned long) ret);
+        cam_note_any(buf);
+    }
+    return ret;
+}
+
+static uintptr_t cam_probe_t0(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                              uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+    return cam_probe_call(0, a0, a1, a2, a3, a4, a5, a6, a7);
+}
+static uintptr_t cam_probe_t1(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                              uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+    return cam_probe_call(1, a0, a1, a2, a3, a4, a5, a6, a7);
+}
+static uintptr_t cam_probe_t2(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                              uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+    return cam_probe_call(2, a0, a1, a2, a3, a4, a5, a6, a7);
+}
+static uintptr_t cam_probe_t3(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                              uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+    return cam_probe_call(3, a0, a1, a2, a3, a4, a5, a6, a7);
+}
+static uintptr_t cam_probe_t4(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                              uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+    return cam_probe_call(4, a0, a1, a2, a3, a4, a5, a6, a7);
+}
+static uintptr_t cam_probe_t5(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                              uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
+    return cam_probe_call(5, a0, a1, a2, a3, a4, a5, a6, a7);
+}
+#endif
+
+static int cam_sym_scan_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
+    (void) sz;
+    (void) arg;
+    const char *nm = info->dlpi_name;
+    if (nm == nullptr || strstr(nm, "libcamera_client.so") == nullptr) {
+        return 0;
+    }
+    uintptr_t bias = (uintptr_t) info->dlpi_addr;
+    ElfW(Dyn) *dyn = nullptr;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dyn = (ElfW(Dyn) *) (bias + info->dlpi_phdr[i].p_vaddr);
+            break;
+        }
+    }
+    if (dyn == nullptr) {
+        cam_note_any("[CAM1] csym no PT_DYNAMIC");
+        return 1;
+    }
+    const ElfW(Sym) *symtab = nullptr;
+    const char *strtab = nullptr;
+    const uint32_t *sysv = nullptr;
+    const uint32_t *gnu = nullptr;
+    for (ElfW(Dyn) *e = dyn; e->d_tag != DT_NULL; e++) {
+        if (e->d_tag == DT_SYMTAB) symtab = (const ElfW(Sym) *) (bias + e->d_un.d_ptr);
+        else if (e->d_tag == DT_STRTAB) strtab = (const char *) (bias + e->d_un.d_ptr);
+        else if (e->d_tag == DT_HASH) sysv = (const uint32_t *) (bias + e->d_un.d_ptr);
+        else if (e->d_tag == DT_GNU_HASH) gnu = (const uint32_t *) (bias + e->d_un.d_ptr);
+    }
+    if (symtab == nullptr || strtab == nullptr) {
+        cam_note_any("[CAM1] csym symtab missing");
+        return 1;
+    }
+    size_t cnt = 0;
+    if (sysv != nullptr) {
+        cnt = sysv[1];
+    } else if (gnu != nullptr) {
+        uint32_t nbuckets = gnu[0];
+        uint32_t symoffset = gnu[1];
+        uint32_t bloom_sz = gnu[2];
+        const uint32_t *buckets = gnu + 4 + bloom_sz * (sizeof(ElfW(Addr)) / 4);
+        const uint32_t *chains = buckets + nbuckets;
+        uint32_t maxidx = 0;
+        for (uint32_t i = 0; i < nbuckets; i++) {
+            if (buckets[i] > maxidx) maxidx = buckets[i];
+        }
+        if (maxidx < symoffset) {
+            cnt = symoffset;
+        } else {
+            uint32_t idx = maxidx;
+            while (!(chains[idx - symoffset] & 1u) && idx < 200000) idx++;
+            cnt = (size_t) idx + 1;
+        }
+    }
+    if (cnt == 0 || cnt > 200000) {
+        cam_note_any("[CAM1] csym count invalid");
+        return 1;
+    }
+    int found = 0;
+    int shown = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        const ElfW(Sym) &s = symtab[i];
+        if (s.st_name == 0 || s.st_name > (1u << 20)) continue;
+        const char *name = strtab + s.st_name;
+        if (strnlen(name, 240) >= 200) continue;
+        if (strstr(name, "Camera") == nullptr) continue;
+        bool isConn = strstr(name, "connect") != nullptr
+                      && strstr(name, "disconnect") == nullptr;
+        bool isInfo = strstr(name, "getCameraInfo") != nullptr;
+        if (!isConn && !isInfo) continue;
+        found++;
+        void *addr = (void *) (bias + s.st_value);
+        if (shown < 24) {
+            shown++;
+            char lb[420];
+            snprintf(lb, sizeof(lb), "[CAM1] csym %s addr=%p val=0x%lx size=%lu",
+                     name, addr, (unsigned long) s.st_value, (unsigned long) s.st_size);
+            cam_note_any(lb);
+        }
+#if defined(__aarch64__)
+        if (s.st_value != 0 && g_probe_slot_cnt < 6) {
+            int slot = g_probe_slot_cnt;
+            CamProbeSlot *ps = &g_probe_slots[slot];
+            snprintf(ps->name, sizeof(ps->name), "%s", name);
+            ps->addr = addr;
+            ps->kind = isConn ? 0 : 1;
+            ps->orig = nullptr;
+            void *tramp = (void *) cam_probe_t0;
+            switch (slot) {
+                case 0: tramp = (void *) cam_probe_t0; break;
+                case 1: tramp = (void *) cam_probe_t1; break;
+                case 2: tramp = (void *) cam_probe_t2; break;
+                case 3: tramp = (void *) cam_probe_t3; break;
+                case 4: tramp = (void *) cam_probe_t4; break;
+                default: tramp = (void *) cam_probe_t5; break;
+            }
+            void *orig = nullptr;
+            int r = DobbyHook(addr, tramp, &orig);
+            ps->orig = (CamGeneric8) orig;
+            g_probe_slot_cnt++;
+            char hb[420];
+            snprintf(hb, sizeof(hb), "[CAM1] cxx ghook slot=%d %s r=%d name=%.150s orig=%p",
+                     slot, r == 0 ? "ok" : "FAIL", r, name, orig);
+            cam_note_any(hb);
+        }
+#endif
+    }
+    char sb[180];
+    snprintf(sb, sizeof(sb), "[CAM1] csym done found=%d shown=%d syms=%lu",
+             found, shown, (unsigned long) cnt);
+    cam_note_any(sb);
+    return 1;
+}
+
+static void cam_scan_camera_symbols() {
+    dl_iterate_phdr(cam_sym_scan_cb, nullptr);
 }
 
 void CameraHook::init(JNIEnv *env) {

@@ -1007,3 +1007,58 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 - 有没有 `[EXITGRP-SYSCALL] ... mod=<xxx>.so+0x...`：有 → 直接拿到静默自杀的模块与偏移；
   没有且心跳仍断 → 基本可判定外部 SIGKILL（系统/vivo /独立看门狗进程），改从风控痕迹（悬浮窗已被本轮去掉）排查；
 - `[ROCKER] skip attach jklive activity=...` 是否出现、`[HANG]` 是否消失（主线程不再被悬浮球锁 4~10s）。
+
+## 第二十五层（2026-12-21 17:58 trace 12953，build 20261218o 复测）
+
+- 本机三份新 trace：主进程 `12953`（`CrashFileReporter`，uid=10262，`[VER] ... 20261218o`）
+  与两个 `:black` 守护进程 trace（`11138`、`14475`，`installServer` 只开 trace 文件，无 SelfGuard）。
+- **`[EXITTRAP]` 生效**：17:57:34.687 起 6 次 `armed new=3 total=3 insns=43 libs=libi,libi,libe` →
+  逐步 `total=11 insns=55`（新 .so 加载即挂上），无 `TSYNC FAIL`。全程 **0 条 `[EXITGRP-SYSCALL]`**：
+  本次死亡不是任何 `/data/*.so` 里裸 `svc exit_group` —— 静默死亡路线基本排除，结合下一层
+  `[HANG]` 已清零，判定这一轮不是崩溃。
+- **`[ROCKER] skip` 生效、`[HANG]` 清零**：8 次 `skip attach/detach jklive activity=...`
+  （CmftLiveLoadingActivity / CmftLiveMainActivity 各 4 次），全程无 `[HANG]` 记录
+  （grep 到的 `CHANGE_NETWORK_STATE` 等是含 `HANG` 子串的权限名，不是 HANG 记录）。
+  活体流程时间恢复正常：Loading attach 56.742 → Main attach 57.274（0.5s，旧版卡 6s）；
+  Main resume 57.275 → `CaptureErrorQuit` 57.380 → `EnvUnsafeQuit` destroy 57.503，全程 <1s。
+  第二次同样 <1s（03.771 → 04.374）。
+- **相机 1 仍是唯一实质故障**：`setup17` 全部 `ret=-1`（id=0/1 各 3 次），`compat=null` → `-22`；
+  `compat` 正常 108 字节 attrRaw 与原一致（pid=12953 uid=10262 pkg=top.niunaijun.blackbox）。
+  Camera2 自测 host/guest 上下文 `onOpened id=0` 均成功（02.736 / 03.380）。
+  `[CAMTX]` 看到 `ICameraService` 两个 vivo 专有调用每次 `open` 前都成功：
+  - `code=1` 请求体 `(int 0, int 1, AttributionSourceState{uid=-1,pid=-1,pkg=top.niunaijun.blackbox})`
+    → 回 `int 2`；
+  - `code=2` 请求体 `(5, "2.0.6")` → 回空 OK；
+  - 其后 `setup17 enter → id=0/1 -> ret=-1` **之间零 binder 事务（`g_in_setup17` 窗口内
+    `in17#` 0 条）**。即 vivo 改过的 `native_setup` 在调 `Camera::connect` 之前/本地就早退返回 -1。
+- **退出流程**：第三次 `camselftest` 失败（`setup17 -1` ×3）→ HomeActivity pause 06.772 →
+  stop 06.956 → `[TOAST] enqueueToast` 07.009 → destroy `finishing=true` 07.050 →
+  trace 07.052 结束（最后 ALIVE tick=32 @06.107，tick=33 未到）。随后 `:black` 新进程 14475 于
+  08.963 启动（空转）。即 OMS 在活体连续失败后自己 finish 退出 → 用户看到的“闪退”，
+  不是信号杀/exit_group 崩溃。本轮无 SIGNAL/SELF-KILL/SYSCALL/SIGSYS。
+- 旧版 `hook_cxx_symbol` 按猜的 mangled 名（AOSP main 六参 `EiiibRKNS_22AttributionSourceStateEi`）
+  仍全 NOTFOUND —— vivo API 37 的 `Camera::connect` 签名不同。
+
+本次修改（build `20261218p`，纯诊断，只动相机符号探针）：
+1. `CameraHook.cpp`：
+   - 新增 `cam_scan_camera_symbols()`：`dl_iterate_phdr` 定位 `libcamera_client.so`，自解析
+     `PT_DYNAMIC` 的 `DT_SYMTAB/DT_STRTAB/DT_HASH/DT_GNU_HASH`，遍历 `.dynsym`，把名字含
+     `Camera` 且含 `connect`（排除 disconnect）/`getCameraInfo` 的导出符号记
+     `[CAM1] csym <mangled> addr=0x.. size=..`（最多 24 条 + `csym done found=..`）；
+   - `__aarch64__` 下对命中符号（最多 6 个）用 **8 参通用 trampoline** `CamGeneric8`
+     （`uintptr_t f(a0..a7)`，寄存器直通可兼容 ≤8 整型/指针参数）DobbyHook，记录
+     `[CAM1] cxx ghook slot=.. ok r=.. name=.. orig=..` 与每次调用
+     `[CAM1] cxx connect-call#n sym=.. a0..a7 in17=.. -> 0x..`（上限 160 条）；
+   - 扫描在首次进入 `new_camera_native_setup17`、调用原生函数**之前**执行一次（确保
+     libcamera_client.so 已加载且钩子在 `Camera::connect` 被调前就位）。
+2. `CrashFileReporter.java` / `SelfGuardHook.cpp`：版本串 → `20261218p (sigsys-chain; exitgrp-trap; camcsym)`。
+
+下次复测看：
+- `[CAM1] csym ...`：列出 vivo API 37 真实的 `Camera::connect` / `getCameraInfo` 符号名；
+- 若 `cxx connect-call ... in17=1` 出现且 `-> 0`（null）→ 拿到 `Camera::connect` 真实入参并确认是
+  connect 内部失败（下一步钩 `CameraBase::connect` 内部/local check）；
+- 若 `csym` 有符号但 `connect-call` 一条都没有（setup17 期间零调用）→ vivo 的 `native_setup`
+  在进入 connect 前本地早退（检查 compat/attr/policy 或 vivo 风控），后续直接往 native_setup
+  内部或 `CameraCompatibilityInfo` 字段方向查；
+- 若 `csym` 扫不到任何 Camera+connect 符号 → 符号被隐藏/改名，改扫 `CameraBase` 或直接
+  反查 `libcamera_client.so` 导出表（下一步在 Java 层用 `dlsym` 探）。
