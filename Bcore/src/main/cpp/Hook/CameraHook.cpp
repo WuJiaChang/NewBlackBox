@@ -144,8 +144,13 @@ static void cam_note_parcel(JNIEnv *env, const char *tag, jobject parcel) {
     }
     jbyteArray arr = (jbyteArray) env->CallObjectMethod(parcel, mMarshal);
     if (env->ExceptionCheck() || arr == nullptr) {
+        jthrowable mex = env->ExceptionCheck() ? env->ExceptionOccurred() : nullptr;
         env->ExceptionClear();
         cam_note(env, "[CAM1] %s parcel size=%d pos=%d marshall-fail", tag, (int) size, (int) pos);
+        if (mex != nullptr) {
+            cam_note_obj(env, "marshall-ex", (jobject) mex);
+            env->DeleteLocalRef(mex);
+        }
         cam_note_parcel_fields(env, tag, parcel, pc, pos);
         env->DeleteLocalRef(pc);
         return;
@@ -252,10 +257,17 @@ HOOK_JNI(jint, camera_native_setup17, JNIEnv *env, jobject thiz, jobject camera_
     jint ret = orig_camera_native_setup17(env, thiz, camera_this, cameraId, compatInfo,
                                           forceSlowJpeg, attributionParcel, devicePolicy);
     g_in_setup17--;
+    // 20261218r: 之前直接在异常挂起状态下调 cam_note（JNI），CallStaticVoidMethod 会被
+    // 挂起异常拦掉 → [orig-threw-exception] 从未落盘，只看到 Java 层的 "Unknown camera
+    // error"。这里先 ExceptionOccurred + Clear，再打消息（含类名/消息）后回填行为不变。
     if (env->ExceptionCheck()) {
-        cam_note(env, "[CAM1] setup17 id=%d orig-threw-exception", (int) cameraId);
-        env->ExceptionDescribe();
+        jthrowable ex = env->ExceptionOccurred();
         env->ExceptionClear();
+        if (ex != nullptr) {
+            cam_note_obj(env, "setup17 orig-ex", (jobject) ex);
+            env->DeleteLocalRef(ex);
+        }
+        cam_note(env, "[CAM1] setup17 id=%d orig-had-exception ret=%d", (int) cameraId, (int) ret);
     }
     cam_note(env, "[CAM1] setup17 id=%d -> ret=%d", (int) cameraId, (int) ret);
     return ret;
@@ -688,82 +700,14 @@ static void init_cam_tx_spy() {
     xdl_close(bl);
 }
 
-// ---------------------------------------------------------------- 20261218p: libcamera_client 符号探针
-// 20261218o 复测：Camera1 setup17 恒 ret=-1，但 setup17 窗口内零 binder 事务 → 失败在
-// libcamera_client.so 本地（Camera::connect 之前/内部早退），且旧版按猜的 mangled 名
-// xdl_sym 全部 NOTFOUND（vivo API 37 签名与 AOSP main 不同）。本版直接扫
-// libcamera_client.so 的 .dynsym，枚举名字含 Camera 且含 connect / getCameraInfo 的导出
-// 符号记 [CAM1] csym，并用 8 参通用 trampoline 挂钩，记录每次调用的参数/返回值
-// [CAM1] cxx connect-call ... in17=.. -> 0x..，确认 Camera::connect 到底有没有被调、返回什么。
-#if defined(__aarch64__)
-typedef uintptr_t (*CamGeneric8)(uintptr_t, uintptr_t, uintptr_t, uintptr_t,
-                                 uintptr_t, uintptr_t, uintptr_t, uintptr_t);
-struct CamProbeSlot {
-    char name[128];
-    void *addr;
-    CamGeneric8 orig;
-    int kind;
-};
-static CamProbeSlot g_probe_slots[6];
-static int g_probe_slot_cnt = 0;
-static int g_probe_calls = 0;
-
-static uintptr_t cam_probe_call(int slot, uintptr_t a0, uintptr_t a1, uintptr_t a2,
-                                uintptr_t a3, uintptr_t a4, uintptr_t a5,
-                                uintptr_t a6, uintptr_t a7) {
-    CamProbeSlot *s = &g_probe_slots[slot];
-    int n = __sync_add_and_fetch(&g_probe_calls, 1);
-    // 20261218q: 先记进入再调 orig —— 若 orig 内部崩溃，上一轮只有返回后的日志会全丢。
-    if (n <= 120) {
-        char buf[460];
-        snprintf(buf, sizeof(buf),
-                 "[CAM1] cxx hit#%d slot=%d sym=%.80s a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx "
-                 "a4=0x%lx a5=0x%lx a6=0x%lx a7=0x%lx in17=%d",
-                 n, slot, s->name, (unsigned long) a0, (unsigned long) a1,
-                 (unsigned long) a2, (unsigned long) a3, (unsigned long) a4,
-                 (unsigned long) a5, (unsigned long) a6, (unsigned long) a7,
-                 g_in_setup17);
-        cam_note_any(buf);
-    }
-    uintptr_t ret = 0;
-    if (s->orig != nullptr) {
-        ret = s->orig(a0, a1, a2, a3, a4, a5, a6, a7);
-    }
-    if (n <= 120) {
-        char buf[260];
-        snprintf(buf, sizeof(buf), "[CAM1] cxx ret#%d slot=%d -> 0x%lx",
-                 n, slot, (unsigned long) ret);
-        cam_note_any(buf);
-    }
-    return ret;
-}
-
-static uintptr_t cam_probe_t0(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
-                              uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
-    return cam_probe_call(0, a0, a1, a2, a3, a4, a5, a6, a7);
-}
-static uintptr_t cam_probe_t1(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
-                              uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
-    return cam_probe_call(1, a0, a1, a2, a3, a4, a5, a6, a7);
-}
-static uintptr_t cam_probe_t2(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
-                              uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
-    return cam_probe_call(2, a0, a1, a2, a3, a4, a5, a6, a7);
-}
-static uintptr_t cam_probe_t3(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
-                              uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
-    return cam_probe_call(3, a0, a1, a2, a3, a4, a5, a6, a7);
-}
-static uintptr_t cam_probe_t4(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
-                              uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
-    return cam_probe_call(4, a0, a1, a2, a3, a4, a5, a6, a7);
-}
-static uintptr_t cam_probe_t5(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
-                              uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7) {
-    return cam_probe_call(5, a0, a1, a2, a3, a4, a5, a6, a7);
-}
-#endif
-
+// ---------------------------------------------------------------- 20261218p/r: libcamera_client 只读探针
+// 20261218pq: 直接用 DobbyHook 钩 libcamera_client 导出符号会自伤——build q 在
+// BpCameraService::getCameraInfo 首次命中后，SIGSEGV 于 libcamera_client.so+0x3c33c，
+// si_addr 恰为 Dobby orig trampoline（0x70b5848214），属 Dobby 重定位/跳板问题。
+// 20261218r 起**只做只读 ELF 解析，不再对 libcamera_client 打任何 Dobby 钩子**：
+//  - [CAM1] csym   列出 Camera*connect*/getCameraInfo 导出符号与首两条指令；
+//  - [CAM1] cthunk 解码 BTI 前缀 + B/BL thunk 的真实内部目标地址（[bti c; b tgt]），
+//    并解析目标命中的最近动态符号，后续再决定安全探测方式。
 static int cam_sym_scan_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
     (void) sz;
     (void) arg;
@@ -852,75 +796,58 @@ static int cam_sym_scan_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
             cam_note_any(lb);
         }
 #if defined(__aarch64__)
-        // 20261218q: 只钩“体积够大 + 参数<=8”的符号。
-        //  - build p 对 size=8 的 thunk（Camera::connect / CameraBase::connect 仅隔 8 字节）
-        //    做 DobbyHook，16 字节补丁互相压坏邻函数，疑似就是本轮“点相机即闪退”元凶；
-        //  - BpCameraService::connect 是 this+8=9 个参数（第 9 个 out 指针在栈上），
-        //    8 参 trampoline 转发不了，orig 会拿到垃圾指针。
-        // 这两类只记 stub 反汇编线索（B/BL 目标），不挂钩。
-        bool skipBig9 = strstr(name, "BpCameraService7connect") != nullptr;
-        bool tooSmall = s.st_size > 0 && s.st_size < 32;
-        if (s.st_value != 0 && (tooSmall || skipBig9) && stub_logs < 8) {
-            uint32_t op = i0 & 0xFC000000u;
+        // 20261218r: 只读解码 thunk，不再对 libcamera_client 做任何 DobbyHook
+        // （build q 钩 BpCameraService::getCameraInfo 后首次命中即 SIGSEGV，
+        //  fault addr == Dobby orig trampoline，钩子自身把函数打坏）。
+        // API 37 的 8 字节导出多为 [bti {c,j,jc}; b <内部实现>]，B 偏移以第二条指令为基准。
+        if (s.st_value != 0 && stub_logs < 12) {
+            uint32_t bti = 0;
+            uint32_t ins = i0;
+            uintptr_t insAddr = addr;
+            if ((i0 & 0xFFFFFC1Fu) == 0xD503241Fu) {   // bti / bti c / bti j / bti jc
+                bti = i0;
+                ins = i1;
+                insAddr = addr + 4;
+            }
+            uint32_t op = ins & 0xFC000000u;
             if (op == 0x14000000u || op == 0x94000000u) {   // B / BL
-                int32_t imm = (int32_t) (i0 & 0x03FFFFFFu);
+                int32_t imm = (int32_t) (ins & 0x03FFFFFFu);
                 if (imm & 0x02000000) imm |= (int32_t) 0xFC000000u;
-                uintptr_t tgt = (uintptr_t) ((intptr_t) addr + (intptr_t) imm * 4);
+                uintptr_t tgt = (uintptr_t) ((intptr_t) insAddr + (intptr_t) imm * 4);
                 const char *tname = "?";
+                uintptr_t tval = 0;
+                size_t tsize = 0;
+                bool exact = false;
+                uintptr_t best = 0;
                 for (size_t k = 0; k < cnt; k++) {
                     const ElfW(Sym) &t = symtab[k];
                     if (t.st_value == 0 || t.st_name == 0 || t.st_name > (1u << 20)) continue;
-                    if (bias + t.st_value == tgt) {
+                    uintptr_t a = bias + t.st_value;
+                    if (a == tgt) {
                         tname = strtab + t.st_name;
+                        tval = t.st_value;
+                        tsize = t.st_size;
+                        exact = true;
                         break;
+                    }
+                    if (a < tgt && a > best) {
+                        best = a;
+                        tname = strtab + t.st_name;
+                        tval = t.st_value;
+                        tsize = t.st_size;
                     }
                 }
                 stub_logs++;
-                char tb[420];
+                char tb[520];
                 snprintf(tb, sizeof(tb),
-                         "[CAM1] cstub %s op=%s i1=%08x target=0x%lx sym=%.140s",
-                         name, op == 0x94000000u ? "BL" : "B", i1,
-                         (unsigned long) tgt, tname);
-                cam_note_any(tb);
-            } else {
-                // 非 B/BL（例如 br xN 或 adrp+add 加载目标）：只记指令字
-                stub_logs++;
-                char tb[260];
-                snprintf(tb, sizeof(tb), "[CAM1] cstub %s non-branch i0=%08x i1=%08x",
-                         name, i0, i1);
+                         "[CAM1] cthunk %s bti=%08x op=%s ins=%08x i1=%08x tgt=0x%lx dval=0x%lx "
+                         "%s=%.100s +0x%lx size=%lu",
+                         name, bti, op == 0x94000000u ? "BL" : "B", ins, i1,
+                         (unsigned long) tgt, (unsigned long) (tgt - bias),
+                         exact ? "sym" : "near", tname,
+                         (unsigned long) (tgt - (bias + tval)), (unsigned long) tsize);
                 cam_note_any(tb);
             }
-        }
-        if (s.st_value != 0 && !tooSmall && !skipBig9 && g_probe_slot_cnt < 6) {
-            int slot = g_probe_slot_cnt;
-            CamProbeSlot *ps = &g_probe_slots[slot];
-            snprintf(ps->name, sizeof(ps->name), "%s", name);
-            ps->addr = addr;
-            ps->kind = isConn ? 0 : 1;
-            ps->orig = nullptr;
-            void *tramp = (void *) cam_probe_t0;
-            switch (slot) {
-                case 0: tramp = (void *) cam_probe_t0; break;
-                case 1: tramp = (void *) cam_probe_t1; break;
-                case 2: tramp = (void *) cam_probe_t2; break;
-                case 3: tramp = (void *) cam_probe_t3; break;
-                case 4: tramp = (void *) cam_probe_t4; break;
-                default: tramp = (void *) cam_probe_t5; break;
-            }
-            void *orig = nullptr;
-            int r = DobbyHook(addr, tramp, &orig);
-            ps->orig = (CamGeneric8) orig;
-            g_probe_slot_cnt++;
-            char hb[420];
-            snprintf(hb, sizeof(hb), "[CAM1] cxx ghook slot=%d %s r=%d name=%.150s orig=%p",
-                     slot, r == 0 ? "ok" : "FAIL", r, name, orig);
-            cam_note_any(hb);
-        } else if (s.st_value != 0) {
-            char kb[320];
-            snprintf(kb, sizeof(kb), "[CAM1] cxx skip %s size=%lu sym=%.140s",
-                     tooSmall ? "small" : (skipBig9 ? "args9" : "slotfull"),
-                     (unsigned long) s.st_size, name);
-            cam_note_any(kb);
         }
 #endif
     }

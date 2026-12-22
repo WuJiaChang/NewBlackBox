@@ -1107,3 +1107,58 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
 下次复测看：闪退是否随危险挂钩移除而消失；若再闪退，trace 末尾应出现 `[SIGNAL] sig= pc= lr=`
 + `[SIGNAL-MOD]` 定位模块；`[CAM1] cstub` 解码出 `Camera::connect` / `BpCameraService::connect`
 thunk 的真实目标符号和指令字。
+
+## 第二十七层（2026-12-22 11:31 trace 32541，build 20261218q 复测）
+
+- 用户反馈“这次调用失败后 闪退”。trace `32541_20261222_113103` 完整记录了两件事：
+  1. **活体仍以相同方式失败**：34.016 创建 `CmftLiveLoadingActivity` → 34.552 `CmftLiveMainActivity`
+     → 34.733/34.761 两次 `ICameraService`（code=1 回 int 2、code=2 回空）→ 34.762 `setup17 enter id=1`
+     → 本轮 `csym`（syms=1201 found=7）后 3 个 ghook ok（slot0 `Camera::reconnect`、
+     slot1 `camera2::BpCameraDeviceUser::getCameraInfo`、slot2 `BpCameraService::getCameraInfo`）
+     → `setup17 id=1 -> ret=-1` → GLThread `finishActivityWithKeyEvent(CaptureErrorQuit)` →
+     34.878/34.884 两个 Activity stop/destroy（`EnvUnsafeQuit`）。第二次（34.786→34.791）同样 -1。
+     全程 `g_in_setup17` 内仍 **0 条 `[CAMTX] in17#`、0 次 cxx hit** → 3 个被钩符号在
+     setup17 期间一次都没被调，`-1` 仍是 `libcamera_client.so` 本地早退（早于 binder 与
+     reconnect / 3 个 getCameraInfo 入口）。
+  2. **真正的 SIGSEGV 是 build q 的 Dobby 钩子自己造成的**：bbox-camtest 线程 36.274 起做
+     4 次 `Camera.open(0/1)`（36.283/36.790/37.296/37.801，setup17 全 -1）后，
+     39.505–39.514 有 3 次 `ICameraService code=1`（r1=2，tid=3603）→
+     **39.515 `[CAM1] cxx hit#1 slot=2 sym=BpCameraService::getCameraInfo a0=0x6e132b1350 a1=0 ... in17=0`**
+     → 无 `cxx ret` → **39.649 SIGSEGV**：`sig=11 code=2 addr=0x70b5848214 tid=3603
+     pc=libcamera_client.so+0x3c33c lr=+0x3c338`。`addr` 恰好等于 build q 打印的
+     slot2 `orig=0x70b5848214`（Dobby 近跳板）；`pc` 落在被钩函数体内（+0x160）。
+     即 build q 第一次通过 Dobby 跳板执行 `BpCameraService::getCameraInfo` 原函数就崩了
+     （Dobby 对该函数重定位/跳板破坏）。[SIGNAL]/[SIGNAL-MOD] 这次成功进 trace，说明
+     build q 的 700ms `sigdelay` 生效。
+  3. 其它：`[EXITTRAP]` armed 7 次 total=12、无 `[EXITGRP-SYSCALL]`；`[ROCKER] skip` 4 次；
+     `[HANG]` 0 条（上一轮卡顿已消）。
+- **setup17 -1 的新线索**：AOSP main 的 `android_hardware_Camera_native_setup`（签名已变为
+  `object,int,rotationOverride,boolean,Parcel,int`，与 vivo API 37 的 compatInfo 版不同）入口先做
+  `attributionSourceStateForJavaParcel(env, parcel, true, clientAttribution)`，失败时**不碰 binder**，
+  直接 `return -EACCES` + `jniThrowRuntimeException("Fail to unparcel AttributionSourceState")`；
+  之后才是 `Camera::connect`（null → `-EACCES`）。本 trace 里 `setup17 attr` 恒为
+  `parcel size=108 pos=0 marshall-fail`（首 4 字节 0x6c=108 恰等于 dataSize），且旧 wrapper 在
+  异常挂起状态下调 `cam_note`（`CallStaticVoidMethod` 会被挂起异常拦截 → `orig-threw-exception`
+  从未落盘）随后 `ExceptionClear()`，Java 只能看到 `Unknown camera error`。**因此 -1 很可能是
+  attr Parcel 解析失败/在 connect 前本地早退，且真实 JNI 异常消息被我们自己吞了**。
+- 本轮改动（build `20261218r`，纯诊断 / 去自伤）：
+  1. `CameraHook.cpp`：**删除全部 libcamera_client DobbyHook**（`cam_probe_t0..t5`、
+     `cam_probe_call`、`g_probe_slots` 等），`cam_sym_scan_cb` 只做只读 ELF 解析；
+     修正 8 字节 thunk 解码：先识别 `bti {,c,j,jc}`（0xd503241f 族，API 37 导出多为
+     `bti c; b <内部实现>`），B/BL 偏移以第二条指令地址为基准，解析目标 dval、精确/最近符号
+     及 `+0x偏移`，记 `[CAM1] cthunk ... tgt=0x.. dval=0x.. sym/near=.. +0x.. size=..`。
+     按上一轮指令字推算：`Camera::connect` thunk（0x8bf18）→ dval≈0x627a8；
+     `CameraBase<Camera>::getCameraInfo`（0x8bf00）→ dval≈0x66e00；
+     `CameraBase<Camera>::connect`（0x8bf20）→ dval≈0x65aa8。
+  2. `CameraHook.cpp`：setup17 wrapper 先 `ExceptionOccurred()` + `ExceptionClear()`，再
+     `cam_note_obj(cam == "setup17 orig-ex")` 记录真实异常类名/消息，随后仍按原行为返回（不重抛）；
+     `cam_note_parcel` 的 marshall 失败也记录 `marshall-ex=...`。
+  3. `SelfGuardHook.cpp` / `CrashFileReporter.java`：版本 → `20261218r`。
+
+下次复测重点：
+- 闪退应消失（已无 libcamera_client Dobby 钩子）；
+- `[CAM1] setup17 orig-ex=...` 若出现 `Fail to unparcel AttributionSourceState` / 权限异常，
+  即钉死 -1 在 `attributionSourceStateForJavaParcel` / connect 前本地检查；
+- `[CAM1] cthunk ... dval=` 确认 3 个 thunk 的真实内部目标；
+- 若无异常且 no binder：下一步需在不改代码页的前提下探 `Camera::connect` 内部
+  （如只改 libandroid_runtime GOT 或只读静态分析），不再用 Dobby 打 libcamera_client。

@@ -1027,7 +1027,7 @@ static void install_self_guard_hooks() {
         }
         sg_log("[NATIVE] [BOOT] watchdog+heartbeat threads started hb=%d", hbr);
     }
-    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218q (sigsys-chain + exitgrp-trap + sigdelay)");
+    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218r (sigsys-chain + exitgrp-trap + sigdelay; sigexc-log)");
     LOGW("SelfGuard hooks installed");
 }
 
