@@ -803,11 +803,11 @@ static int cam_sym_scan_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
         if (s.st_value != 0 && stub_logs < 12) {
             uint32_t bti = 0;
             uint32_t ins = i0;
-            uintptr_t insAddr = addr;
+            uintptr_t insAddr = (uintptr_t) addr;
             if ((i0 & 0xFFFFFC1Fu) == 0xD503241Fu) {   // bti / bti c / bti j / bti jc
                 bti = i0;
                 ins = i1;
-                insAddr = addr + 4;
+                insAddr = (uintptr_t) addr + 4;
             }
             uint32_t op = ins & 0xFC000000u;
             if (op == 0x14000000u || op == 0x94000000u) {   // B / BL
