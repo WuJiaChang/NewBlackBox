@@ -1162,3 +1162,55 @@ thunk 的真实目标符号和指令字。
 - `[CAM1] cthunk ... dval=` 确认 3 个 thunk 的真实内部目标；
 - 若无异常且 no binder：下一步需在不改代码页的前提下探 `Camera::connect` 内部
   （如只改 libandroid_runtime GOT 或只读静态分析），不再用 Dobby 打 libcamera_client。
+
+## 第二十八层（2026-12-22 17:19 trace 3128，build 20261218r 复测）
+
+- build r（移除 libcamera_client DobbyHook + setup17 异常记录）已生效（`[VER] ... 20261218r`），
+  **不再是闪退**：全程无 SIGSEGV/SIGSYS/SELF-KILL/SYSCALL/EXITGRP-SYSCALL，`[HANG]` 0 条
+  （grep 到的 HANG 都在 `CHANGE_*` 权限名里），`[ROCKER] skip` 4 次、`[EXITTRAP]` armed 共 12。
+  用户看到的“调摄像头直接失败”= 17:18:56.443 `setup17 id=1 -> ret=-1` → GLThread
+  `finishActivityWithKeyEvent(CaptureErrorQuit)` → Main pause/stop/destroy（`EnvUnsafeQuit`，
+  56.567/56.572）→ 56.618 HomeActivity resume —— 0.2s 内活体失败自退，不是崩溃。
+- **-1 的定位进展**：
+  - `setup17 orig-ex` **0 条**：真实 native_setup 没抛任何 JNI 异常（不是
+    `Fail to unparcel AttributionSourceState` 那条会返回 -EACCES 的路径）。
+  - `marshall-ex=RuntimeException: Tried to marshall a Parcel that contains objects (binders or FDs)`：
+    解码 attrRaw 108 字节，偏移 0x48 起是 flat_binder_object（type=0x73622a85
+    =BINDER_TYPE_BINDER、flags=0x113、binder=0x6ee30999d0、cookie=0x6f23020270）——API 37 的
+    AttributionSourceState 自带 binder token，native `readFromParcel` 正常；marshall-fail 只是
+    探针不能序列化对象，**不是失败原因**（字段 pid=3128 uid=10423 pkg=top.niunaijun.blackbox 都正常）。
+  - setup17 窗口 `in17#` 0 条：enter→ret 的 4ms（含 csym 扫描）内同线程零 binder 事务（任何
+    interface）；-1 即 -EPERM，Java `Camera` 构造按 checkInitErrors 落到 `Unknown camera error`。
+  - 对照：`camselftest#hostctx` 传 compat=null 时 **ret=-22 (-EINVAL)**（另一条本地校验）；
+    反射构造 `CameraCompatibilityInfo.<init>` 无无参构造（NoSuchMethodException）。
+- `cthunk` 解码出 vivo API 37 真实内部目标（dval）：`Camera::connect`→0x62838（紧接
+  `Camera::~Camera` 尾 0x627f0+0x48 的未导出局部函数）；`CameraBase<Camera>::getCameraInfo`→0x66e00；
+  `CameraBase<Camera>::connect`→0x65aa8。3 个导出 thunk 均为 `bti c; b <dval>`。
+- Camera2 正常：01.799 code=5 connectDevice → `[CAM2:host] onOpened id=0`；02.411 code=11
+  getCameraCharacteristics → connectDevice → `[CAM2:guest] onOpened id=0`。
+- camselftest（57.960 起）：open(1)×2、open(0)×2 再各一轮，全 FAIL Unknown camera error
+  （setup17 均 -1）。
+
+本轮改动（build `20261218s`，诊断，只改数据、不补任何代码页）：
+1. `CameraHook.cpp` 新增 GOT 探针（arm64）：
+   - `cam_sym_scan_cb` 记下 libcamera_client 里 `Camera::connect` 导出地址 `g_cam_connect_export`；
+   - 首次 `setup17` 扫完符号后调 `cam_install_connect_got_probe()`：按 `orig_camera_native_setup17`
+     地址用 `dl_iterate_phdr` 定位其所属模块（预期 libandroid_runtime.so），解析 `PT_DYNAMIC` 的
+     `DT_SYMTAB/DT_STRTAB/DT_JMPREL/DT_PLTRELSZ/DT_PLTREL/DT_RELA/DT_RELASZ`，遍历 `Elf64_Rela`
+     （`R_AARCH64_JUMP_SLOT/GLOB_DAT/ABS64` 且符号名含 Camera+connect）→ 记
+     `[CAM1] got module/relocs/reloc ...`；恰好 `Camera::connect` 且槽值==导出地址时
+     `mprotect(RW)` 把 GOT 槽换成 gate → `[CAM1] got hook OK slot= old= gate=`；
+   - `cam_connect_gate`（aarch64 汇编）：`bti jc`；保存 x0..x7 与原 x8（sret 指针）→
+     `bl cam_connect_pre`（记 `[CAM1] cxx connect enter#n x0..x5 x8 tid in17`）→ 恢复全部参数
+     含 x8 → `blr g_cam_connect_orig` → 记返回值与 `*(sret)`（`[CAM1] cxx connect leave#n
+     x0 sret spCam`）→ 原样返回。
+2. `SelfGuardHook.cpp` / `CrashFileReporter.java`：版本 → `20261218s ... camgot`。
+
+下次复测看：
+- `[CAM1] got hook OK` 是否出现；出现且 `cxx connect enter#.. in17=1`：
+  - `leave .. spCam=0x0` → 确认 vivo native_setup 调了 `Camera::connect` 但返回 null，
+    本地早退点在 `Camera::connect`/`CameraBase::connect` 内（下一步读 0x62838 内部路径）；
+  - `spCam=0x...` 非 0 → connect 成功，失败在其后流程；
+- 只有 `got reloc` 无 `hook OK` → 看槽值/符号名/`jmprel` 是否解析；无任何 Camera reloc →
+  该模块未直接调 `Camera::connect`（符号不同或 native_setup 没走到）；
+- `foundMod=0` 或 `export addr 0` → 下轮补 `impl` 列表。
