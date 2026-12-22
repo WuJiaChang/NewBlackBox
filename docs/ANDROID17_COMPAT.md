@@ -1062,3 +1062,48 @@ SelfGuard（Hook/SelfGuardHook.cpp，Dobby）：
   内部或 `CameraCompatibilityInfo` 字段方向查；
 - 若 `csym` 扫不到任何 Camera+connect 符号 → 符号被隐藏/改名，改扫 `CameraBase` 或直接
   反查 `libcamera_client.so` 导出表（下一步在 Java 层用 `dlsym` 探）。
+
+## 第二十六层（2026-12-22 09:32 trace 16257，build 20261218p 复测）
+
+- 新构建 `20261218p` 已生效（`[VER] ... 20261218p`）。用户“一点摄像头就闪退”的完整时间线：
+  24.147 `start CmftLiveLoadingActivity` → 24.751 create MainActivity → 24.888 resume →
+  24.949 `ICameraService code=1`（回 int 2）→ 24.985 `code=2` → 24.986 `setup17 enter id=1` →
+  24.992 `setup17 id=1 -> ret=-1` → 24.993 GLThread 调 `finishActivityWithKeyEvent`
+  `quitCode=CaptureErrorQuit` → 25.021 最后一条心跳 `[EXITTRAP] armed new=5 total=12 insns=67
+  libs=libN,libp,libc,libi`，trace 到此终止。**没有 pause/stop/destroy，也没有 [SIGNAL]/[SYS...]，
+  无 4 帧日志** —— 进程在 finish 后约 28ms 直接没了。
+- `[CAM1] csym` 成功（`syms=1201 found=7 shown=7`），vivo API 37 真实符号：
+  1. `BpCameraService::connect(sp<ICameraClient> const&, int, int, CameraCompatibilityInfo const&, bool, AttributionSourceState const&, int, sp<ICamera>*)` size=988 —— **this+8=9 个参数**；
+  2. `Camera::connect(int, int, CameraCompatibilityInfo const&, bool, AttributionSourceState const&, int)` size=8（val=0x8bf18）；
+  3. `Camera::reconnect()` size=612；
+  4. `CameraBase<Camera,CameraTraits<Camera>>::getCameraInfo(int, CameraCompatibilityInfo const&, AttributionSourceState const&, int, CameraInfo*)` size=8（0x8bf00）；
+  5. `CameraBase<Camera,CameraTraits<Camera>>::connect(...)` size=8（0x8bf20）；
+  6. `camera2::BpCameraDeviceUser::getCameraInfo(CameraMetadata*)` size=856；
+  7. `BpCameraService::getCameraInfo(...)` size=948。
+  6 个 DobbyHook 全部 `ghook ok r=0`，但 setup17 的 orig 执行完仍 ret=-1，且全程 **0 条
+  `cxx hit/call`** → vivo 的 `native_setup` 在调用这些 `libcamera_client` 符号之前就本地早退。
+- **build p 闪退高度疑似自伤**：
+  - 三个 size=8 的符号是紧挨着的 thunk（0x8bf00 / 0x8bf18 / 0x8bf20，间隔 8 字节），
+    DobbyHook 的 arm64 补丁约 16 字节：钩 0x8bf18 会压掉 0x8bf20 的序言，再钩 0x8bf20 时
+    Dobby 在已被补丁覆盖的字节上做 relocate，邻函数/原跳板都被写坏；
+  - `BpCameraService::connect` 是 this+8=9 参（第 9 个 out `sp<ICamera>*` 在栈上），
+    `cam_probe_tN`（8 个 uintptr_t）→ `s->orig(a0..a7)` 不转发栈上第 9 参，原函数拿到垃圾指针；
+  - fatal 信号处理器 `sg_log_raw` 只写 `native_log.txt`，随后立刻 `exit_group`，Java 侧
+    150ms 轮询的 `[NLOG]` 镜像来不及把 `[SIGNAL]` 搬进 trace → 看起来就是“静默闪退”。
+
+本轮改动（build `20261218q`，纯诊断）：
+1. `CameraHook.cpp`：`cam_sym_scan_cb` 只钩 `st_size >= 32` 且参数 ≤8 的符号（本轮只剩
+   `Camera::reconnect`、`camera2::BpCameraDeviceUser::getCameraInfo`、`BpCameraService::getCameraInfo`
+   三个）；`st_size < 32` 记 `[CAM1] cxx skip small`，`BpCameraService7connect` 记
+   `[CAM1] cxx skip args9`；对这两类读首 8 字节并解码 B/BL 相对跳转，记
+   `[CAM1] cstub ... op=B target=0x.. sym=`（thunk 真身符号）或 `non-branch i0/i1`；
+   `csym` 行加 `i0/i1` 指令字；probe 改为先记 `[CAM1] cxx hit#n ... in17=..` 再调 orig，
+   返回后记 `[CAM1] cxx ret#n -> 0x..`（防 orig 内崩溃时日志全丢）。
+2. `SelfGuardHook.cpp`：fatal 信号分支在 `exit_group(128+sig)` 前裸 `syscall(__NR_nanosleep)`
+   700ms，给 150ms 镜像轮询留时间把 `[SIGNAL]`/`[SIGNAL-MOD]` 抄进 trace；rev →
+   `20261218q (sigsys-chain + exitgrp-trap + sigdelay)`。
+3. `CrashFileReporter.java`：VER → `20261218q (sigsys-chain; exitgrp-trap; camcsym-safe)`。
+
+下次复测看：闪退是否随危险挂钩移除而消失；若再闪退，trace 末尾应出现 `[SIGNAL] sig= pc= lr=`
++ `[SIGNAL-MOD]` 定位模块；`[CAM1] cstub` 解码出 `Camera::connect` / `BpCameraService::connect`
+thunk 的真实目标符号和指令字。

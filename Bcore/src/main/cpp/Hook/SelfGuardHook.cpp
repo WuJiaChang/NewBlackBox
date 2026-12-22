@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <stdint.h>
+#include <time.h>
 #include <sys/ucontext.h>
 #include <sys/syscall.h>
 #include <unwind.h>
@@ -310,6 +311,14 @@ static void sg_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     if (fatal) {
         // 20261218g: seccomp 已在内核层锁住致命信号的 rt_sigaction，进程内无法恢复 SIG_DFL。
         // 直接 exit_group(128+sig) 结束，避免 raise 回到本处理器无限循环。
+        // 20261218q: build p 复测里进程在 setup17 -1 后 ~28ms 静默消失，[SIGNAL] 只写进
+        // native_log.txt，Java 侧 150ms 轮询的 [NLOG] 镜像来不及搬进 trace（exit_group
+        // 立刻收掉进程）。致命信号后先等 700ms 让镜像线程把这行抄进 trace，再退出。
+        // 信号处理器里只走裸 syscall（nanosleep/exit_group），不碰 malloc/JNI/锁。
+        struct timespec delay;
+        delay.tv_sec = 0;
+        delay.tv_nsec = 700000000L;
+        syscall(__NR_nanosleep, &delay, nullptr);
         syscall(__NR_exit_group, 128 + sig);
         for (;;) {
             pause();
@@ -1018,7 +1027,7 @@ static void install_self_guard_hooks() {
         }
         sg_log("[NATIVE] [BOOT] watchdog+heartbeat threads started hb=%d", hbr);
     }
-    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218p (sigsys-chain + exitgrp-trap)");
+    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218q (sigsys-chain + exitgrp-trap + sigdelay)");
     LOGW("SelfGuard hooks installed");
 }
 

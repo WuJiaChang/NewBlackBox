@@ -712,21 +712,27 @@ static uintptr_t cam_probe_call(int slot, uintptr_t a0, uintptr_t a1, uintptr_t 
                                 uintptr_t a3, uintptr_t a4, uintptr_t a5,
                                 uintptr_t a6, uintptr_t a7) {
     CamProbeSlot *s = &g_probe_slots[slot];
+    int n = __sync_add_and_fetch(&g_probe_calls, 1);
+    // 20261218q: 先记进入再调 orig —— 若 orig 内部崩溃，上一轮只有返回后的日志会全丢。
+    if (n <= 120) {
+        char buf[460];
+        snprintf(buf, sizeof(buf),
+                 "[CAM1] cxx hit#%d slot=%d sym=%.80s a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx "
+                 "a4=0x%lx a5=0x%lx a6=0x%lx a7=0x%lx in17=%d",
+                 n, slot, s->name, (unsigned long) a0, (unsigned long) a1,
+                 (unsigned long) a2, (unsigned long) a3, (unsigned long) a4,
+                 (unsigned long) a5, (unsigned long) a6, (unsigned long) a7,
+                 g_in_setup17);
+        cam_note_any(buf);
+    }
     uintptr_t ret = 0;
     if (s->orig != nullptr) {
         ret = s->orig(a0, a1, a2, a3, a4, a5, a6, a7);
     }
-    int n = __sync_add_and_fetch(&g_probe_calls, 1);
-    if (n <= 160) {
-        char buf[460];
-        snprintf(buf, sizeof(buf),
-                 "[CAM1] cxx %s-call#%d sym=%.72s a0=0x%lx a1=0x%lx a2=0x%lx a3=0x%lx "
-                 "a4=0x%lx a5=0x%lx a6=0x%lx a7=0x%lx in17=%d -> 0x%lx",
-                 s->kind == 0 ? "connect" : "getinfo", n, s->name,
-                 (unsigned long) a0, (unsigned long) a1, (unsigned long) a2,
-                 (unsigned long) a3, (unsigned long) a4, (unsigned long) a5,
-                 (unsigned long) a6, (unsigned long) a7, g_in_setup17,
-                 (unsigned long) ret);
+    if (n <= 120) {
+        char buf[260];
+        snprintf(buf, sizeof(buf), "[CAM1] cxx ret#%d slot=%d -> 0x%lx",
+                 n, slot, (unsigned long) ret);
         cam_note_any(buf);
     }
     return ret;
@@ -818,6 +824,7 @@ static int cam_sym_scan_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
     }
     int found = 0;
     int shown = 0;
+    int stub_logs = 0;
     for (size_t i = 0; i < cnt; i++) {
         const ElfW(Sym) &s = symtab[i];
         if (s.st_name == 0 || s.st_name > (1u << 20)) continue;
@@ -830,15 +837,61 @@ static int cam_sym_scan_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
         if (!isConn && !isInfo) continue;
         found++;
         void *addr = (void *) (bias + s.st_value);
+        uint32_t i0 = 0, i1 = 0;
+        if (s.st_value != 0 && s.st_size >= 4) {
+            memcpy(&i0, addr, sizeof(i0));
+            if (s.st_size >= 8) memcpy(&i1, (const char *) addr + 4, sizeof(i1));
+        }
         if (shown < 24) {
             shown++;
-            char lb[420];
-            snprintf(lb, sizeof(lb), "[CAM1] csym %s addr=%p val=0x%lx size=%lu",
-                     name, addr, (unsigned long) s.st_value, (unsigned long) s.st_size);
+            char lb[520];
+            snprintf(lb, sizeof(lb),
+                     "[CAM1] csym %s addr=%p val=0x%lx size=%lu i0=%08x i1=%08x",
+                     name, addr, (unsigned long) s.st_value,
+                     (unsigned long) s.st_size, i0, i1);
             cam_note_any(lb);
         }
 #if defined(__aarch64__)
-        if (s.st_value != 0 && g_probe_slot_cnt < 6) {
+        // 20261218q: 只钩“体积够大 + 参数<=8”的符号。
+        //  - build p 对 size=8 的 thunk（Camera::connect / CameraBase::connect 仅隔 8 字节）
+        //    做 DobbyHook，16 字节补丁互相压坏邻函数，疑似就是本轮“点相机即闪退”元凶；
+        //  - BpCameraService::connect 是 this+8=9 个参数（第 9 个 out 指针在栈上），
+        //    8 参 trampoline 转发不了，orig 会拿到垃圾指针。
+        // 这两类只记 stub 反汇编线索（B/BL 目标），不挂钩。
+        bool skipBig9 = strstr(name, "BpCameraService7connect") != nullptr;
+        bool tooSmall = s.st_size > 0 && s.st_size < 32;
+        if (s.st_value != 0 && (tooSmall || skipBig9) && stub_logs < 8) {
+            uint32_t op = i0 & 0xFC000000u;
+            if (op == 0x14000000u || op == 0x94000000u) {   // B / BL
+                int32_t imm = (int32_t) (i0 & 0x03FFFFFFu);
+                if (imm & 0x02000000) imm |= (int32_t) 0xFC000000u;
+                uintptr_t tgt = (uintptr_t) ((intptr_t) addr + (intptr_t) imm * 4);
+                const char *tname = "?";
+                for (size_t k = 0; k < cnt; k++) {
+                    const ElfW(Sym) &t = symtab[k];
+                    if (t.st_value == 0 || t.st_name == 0 || t.st_name > (1u << 20)) continue;
+                    if (bias + t.st_value == tgt) {
+                        tname = strtab + t.st_name;
+                        break;
+                    }
+                }
+                stub_logs++;
+                char tb[420];
+                snprintf(tb, sizeof(tb),
+                         "[CAM1] cstub %s op=%s i1=%08x target=0x%lx sym=%.140s",
+                         name, op == 0x94000000u ? "BL" : "B", i1,
+                         (unsigned long) tgt, tname);
+                cam_note_any(tb);
+            } else {
+                // 非 B/BL（例如 br xN 或 adrp+add 加载目标）：只记指令字
+                stub_logs++;
+                char tb[260];
+                snprintf(tb, sizeof(tb), "[CAM1] cstub %s non-branch i0=%08x i1=%08x",
+                         name, i0, i1);
+                cam_note_any(tb);
+            }
+        }
+        if (s.st_value != 0 && !tooSmall && !skipBig9 && g_probe_slot_cnt < 6) {
             int slot = g_probe_slot_cnt;
             CamProbeSlot *ps = &g_probe_slots[slot];
             snprintf(ps->name, sizeof(ps->name), "%s", name);
@@ -862,6 +915,12 @@ static int cam_sym_scan_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
             snprintf(hb, sizeof(hb), "[CAM1] cxx ghook slot=%d %s r=%d name=%.150s orig=%p",
                      slot, r == 0 ? "ok" : "FAIL", r, name, orig);
             cam_note_any(hb);
+        } else if (s.st_value != 0) {
+            char kb[320];
+            snprintf(kb, sizeof(kb), "[CAM1] cxx skip %s size=%lu sym=%.140s",
+                     tooSmall ? "small" : (skipBig9 ? "args9" : "slotfull"),
+                     (unsigned long) s.st_size, name);
+            cam_note_any(kb);
         }
 #endif
     }
