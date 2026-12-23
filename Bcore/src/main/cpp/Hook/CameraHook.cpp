@@ -1983,6 +1983,11 @@ static void cam_probe_attribution_once(JNIEnv *env, jobject parcel) {
 static void cam_install_connect_got_probe() {
     cam_note_any("[CAM1] got skip: non-aarch64");
 }
+// 20261218w 编译修复: armeabi-v7a 没有 callsite 探针实现，补桩避免链接失败。
+static void cam_probe_native_setup_calls(uintptr_t fn) {
+    (void) fn;
+    cam_note_any("[CAM1] callsite skip: non-aarch64");
+}
 #endif
 
 void CameraHook::init(JNIEnv *env) {
