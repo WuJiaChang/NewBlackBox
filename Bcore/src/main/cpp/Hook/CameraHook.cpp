@@ -236,9 +236,11 @@ static int g_in17_logs = 0;
 static bool g_cam_sym_scanned = false;
 static bool g_cam_got_tried = false;
 static bool g_cam_as_probe_done = false;
+static bool g_cam_call_probe_done = false;
 static void cam_scan_camera_symbols();
 static void cam_install_connect_got_probe();
 static void cam_probe_attribution_once(JNIEnv *env, jobject parcel);
+static void cam_probe_native_setup_calls(uintptr_t fn);
 
 // 20261218v: 首次 setup17 把 orig native_setup 前 5632 字节按 44 words/行打到 trace，
 // 离线还原成 ELF .text 反汇编，直接看 readFromParcel 之后的控制流与 return -1 位置。
@@ -288,6 +290,10 @@ HOOK_JNI(jint, camera_native_setup17, JNIEnv *env, jobject thiz, jobject camera_
     if (!g_cam_as_probe_done) {
         g_cam_as_probe_done = true;
         cam_probe_attribution_once(env, attributionParcel);
+    }
+    if (!g_cam_call_probe_done) {
+        g_cam_call_probe_done = true;
+        cam_probe_native_setup_calls((uintptr_t) orig_camera_native_setup17);
     }
     g_in_setup17++;
     jint ret = orig_camera_native_setup17(env, thiz, camera_this, cameraId, compatInfo,
@@ -1100,10 +1106,12 @@ __asm__(
 //  2) 首次 setup17 把 orig 函数开头 5632 字节按 32-bit 字打到 trace（`[CAM1] ndXX ...`），
 //     离线还原反汇编，直接看 readFromParcel 之后的控制流和 -1 返回点。
 #define CAM_TRACE_MAX 8
-extern "C" uintptr_t g_cam_trace_origs[CAM_TRACE_MAX] = {0};
-extern "C" void cam_tr_stub0();
-extern "C" void cam_tr_stub1();
-extern "C" void cam_tr_stub2();
+extern "C" uintptr_t g_cam_trace_orig0 = 0;
+extern "C" uintptr_t g_cam_trace_orig1 = 0;
+extern "C" uintptr_t g_cam_trace_orig2 = 0;
+extern "C" void cam_tr_gate0();
+extern "C" void cam_tr_gate1();
+extern "C" void cam_tr_gate2();
 
 static const char *const kCamTraceSyms[CAM_TRACE_MAX] = {
         "_ZN7android10CameraBaseINS_6CameraENS_12CameraTraitsIS1_EEE13getCameraInfoEiRKNS_7content3res23CameraCompatibilityInfoERKNS5_22AttributionSourceStateEiPNS_8hardware10CameraInfoE",
@@ -1113,25 +1121,34 @@ static const char *const kCamTraceSyms[CAM_TRACE_MAX] = {
 static const char *const kCamTraceTags[CAM_TRACE_MAX] = {
         "getCameraInfo", "compatToNative", "getNumberOfCameras", "?", "?", "?", "?", "?"};
 static int g_cam_trace_cnt[CAM_TRACE_MAX] = {0};
+static uintptr_t g_cam_trace_old[CAM_TRACE_MAX] = {0};
 
-static uintptr_t cam_trace_stub_for(int ti) {
-    if (ti == 0) return (uintptr_t) cam_tr_stub0;
-    if (ti == 1) return (uintptr_t) cam_tr_stub1;
-    if (ti == 2) return (uintptr_t) cam_tr_stub2;
+static uintptr_t cam_trace_gate_for(int ti) {
+    if (ti == 0) return (uintptr_t) cam_tr_gate0;
+    if (ti == 1) return (uintptr_t) cam_tr_gate1;
+    if (ti == 2) return (uintptr_t) cam_tr_gate2;
     return 0;
 }
 
-extern "C" void cam_trace_pre(uint64_t *f, uint64_t id) {
+static uintptr_t *cam_trace_orig_slot(int ti) {
+    if (ti == 0) return &g_cam_trace_orig0;
+    if (ti == 1) return &g_cam_trace_orig1;
+    if (ti == 2) return &g_cam_trace_orig2;
+    return nullptr;
+}
+
+extern "C" void cam_trace_pre(uint64_t *f, uint64_t id, uint64_t ip0) {
     if (id >= CAM_TRACE_MAX) return;
     int n = __sync_add_and_fetch(&g_cam_trace_cnt[id], 1);
     if (n <= 24) {
-        char buf[480];
+        char buf[540];
         snprintf(buf, sizeof(buf),
                  "[CAM1] tr %s enter#%d x0=0x%lx x1=0x%lx x2=0x%lx x3=0x%lx x4=0x%lx "
-                 "x5=0x%lx tid=%d in17=%d",
+                 "x5=0x%lx ip0=0x%lx tid=%d in17=%d",
                  kCamTraceTags[id], n, (unsigned long) f[0], (unsigned long) f[1],
                  (unsigned long) f[2], (unsigned long) f[3], (unsigned long) f[4],
-                 (unsigned long) f[5], (int) syscall(__NR_gettid), g_in_setup17);
+                 (unsigned long) f[5], (unsigned long) ip0, (int) syscall(__NR_gettid),
+                 g_in_setup17);
         cam_note_any(buf);
     }
 }
@@ -1148,65 +1165,222 @@ extern "C" void cam_trace_post(uint64_t *f, uint64_t id) {
     }
 }
 
-__asm__(
-        ".text\n"
-        ".global cam_tr_gate\n"
-        ".type cam_tr_gate, %function\n"
-        "cam_tr_gate:\n"
-        "  sub sp, sp, #176\n"
-        "  stp x29, x30, [sp, #0]\n"
-        "  mov x29, sp\n"
-        "  stp x0, x1, [sp, #16]\n"
-        "  stp x2, x3, [sp, #32]\n"
-        "  stp x4, x5, [sp, #48]\n"
-        "  stp x6, x7, [sp, #64]\n"
-        "  stp x8, x16, [sp, #80]\n"
-        "  add x0, sp, #16\n"
-        "  mov x1, x16\n"
-        "  bl cam_trace_pre\n"
-        "  ldp x0, x1, [sp, #16]\n"
-        "  ldp x2, x3, [sp, #32]\n"
-        "  ldp x4, x5, [sp, #48]\n"
-        "  ldp x6, x7, [sp, #64]\n"
-        "  ldp x8, x16, [sp, #80]\n"
-        "  adrp x17, g_cam_trace_origs\n"
-        "  add x17, x17, :lo12:g_cam_trace_origs\n"
-        "  ldr x17, [x17, x16, lsl #3]\n"
-        "  cbz x17, 1f\n"
-        "  blr x17\n"
-        "  b 2f\n"
-        "1:\n"
-        "  mov x0, xzr\n"
-        "2:\n"
-        "  stp x0, x1, [sp, #96]\n"
-        "  ldr x1, [sp, #88]\n"
-        "  add x0, sp, #96\n"
-        "  bl cam_trace_post\n"
-        "  ldp x0, x1, [sp, #96]\n"
-        "  ldp x29, x30, [sp], #176\n"
-        "  ret\n"
-        ".size cam_tr_gate, .-cam_tr_gate\n"
-        ".global cam_tr_stub0\n"
-        ".type cam_tr_stub0, %function\n"
-        "cam_tr_stub0:\n"
-        "  bti jc\n"
-        "  mov x16, #0\n"
-        "  b cam_tr_gate\n"
-        ".size cam_tr_stub0, .-cam_tr_stub0\n"
-        ".global cam_tr_stub1\n"
-        ".type cam_tr_stub1, %function\n"
-        "cam_tr_stub1:\n"
-        "  bti jc\n"
-        "  mov x16, #1\n"
-        "  b cam_tr_gate\n"
-        ".size cam_tr_stub1, .-cam_tr_stub1\n"
-        ".global cam_tr_stub2\n"
-        ".type cam_tr_stub2, %function\n"
-        "cam_tr_stub2:\n"
-        "  bti jc\n"
-        "  mov x16, #2\n"
-        "  b cam_tr_gate\n"
-        ".size cam_tr_stub2, .-cam_tr_stub2\n");
+// 20261218w: 三个 trace gate 各自独立编译成完整门（不再经 x16 传 id / 不再查表）。
+// trace 26479 里 tr gate 第一次命中就崩在 `ldr x17,[x17,x16,lsl#3]`（id 寄存器 x16
+// 变成了大指针，cam_trace_pre 都没打 enter），所以直接干掉 id 寄存器和全局表：
+// 每个门自己 mov x1,#id、自己 adrp+ldr 专属 orig 槽（和 as gate 生效的写法一致），
+// 并把入口 x16 当诊断值传给 pre（记 ip0=）。
+#define CAM_TR_GATE_BODY(N, ORIG) \
+        ".text\n" \
+        ".global cam_tr_gate" #N "\n" \
+        ".type cam_tr_gate" #N ", %function\n" \
+        "cam_tr_gate" #N ":\n" \
+        "  bti jc\n" \
+        "  sub sp, sp, #176\n" \
+        "  stp x29, x30, [sp, #0]\n" \
+        "  mov x29, sp\n" \
+        "  stp x0, x1, [sp, #16]\n" \
+        "  stp x2, x3, [sp, #32]\n" \
+        "  stp x4, x5, [sp, #48]\n" \
+        "  stp x6, x7, [sp, #64]\n" \
+        "  stp x8, x16, [sp, #80]\n" \
+        "  add x0, sp, #16\n" \
+        "  mov x1, #" #N "\n" \
+        "  ldr x2, [sp, #88]\n" \
+        "  bl cam_trace_pre\n" \
+        "  ldp x0, x1, [sp, #16]\n" \
+        "  ldp x2, x3, [sp, #32]\n" \
+        "  ldp x4, x5, [sp, #48]\n" \
+        "  ldp x6, x7, [sp, #64]\n" \
+        "  ldp x8, x16, [sp, #80]\n" \
+        "  adrp x17, " #ORIG "\n" \
+        "  ldr x17, [x17, :lo12:" #ORIG "]\n" \
+        "  cbz x17, 1f\n" \
+        "  blr x17\n" \
+        "  b 2f\n" \
+        "1:\n" \
+        "  mov x0, xzr\n" \
+        "2:\n" \
+        "  stp x0, x1, [sp, #96]\n" \
+        "  mov x1, #" #N "\n" \
+        "  add x0, sp, #96\n" \
+        "  bl cam_trace_post\n" \
+        "  ldp x0, x1, [sp, #96]\n" \
+        "  ldp x29, x30, [sp], #176\n" \
+        "  ret\n" \
+        ".size cam_tr_gate" #N ", .-cam_tr_gate" #N "\n"
+
+__asm__(CAM_TR_GATE_BODY(0, g_cam_trace_orig0));
+__asm__(CAM_TR_GATE_BODY(1, g_cam_trace_orig1));
+__asm__(CAM_TR_GATE_BODY(2, g_cam_trace_orig2));
+
+// ---------------------------------------------------------------- 20261218w: native_setup 调用点探测
+// trace 26479 的 nd dump 反汇编出 vivo native_setup 的关键控制流（相对函数入口偏移）：
+//   0x98  bl 0x165c   (env, attrParcel, 1, attr@sp+0x38)  -> 走 readFromParcel，返回 0 才继续，否则 -22
+//   0xc8  bl 0x180af4 (env, compatObj, compat@sp+0x18)    -> 返回 0 才继续，否则 -22
+//   0x10c bl 0x11f124 (env, x1) 返回 bool；false -> 0x2e4 直接 mov w19,#-1（无异常）
+//   0x114 bl 0x17ed24 -> w0 当第二参
+//   0x13c bl 0x180b24 (id, w0, compat, forceSlow, attr, policy)，x8=&sp<Camera>（sret）
+//   ...
+// 本版不再靠 gate 猜，直接在首次 setup17 时读这些 bl 指令、解出目标（PLT 槽 + 槽值/名字），
+// 并把几个被调 helper 的开头机器码 dump 出来（h_ret1=0x11f124 就是 -1 那个判断的候选）。
+struct CamRtRanges {
+    uintptr_t lo;
+    uintptr_t hi;
+    int segs;
+};
+
+static int cam_rt_range_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
+    (void) sz;
+    CamRtRanges *r = (CamRtRanges *) arg;
+    if (info->dlpi_name == nullptr || strstr(info->dlpi_name, "libandroid_runtime.so") == nullptr)
+        return 0;
+    uintptr_t bias = (uintptr_t) info->dlpi_addr;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) &p = info->dlpi_phdr[i];
+        if (p.p_type != PT_LOAD) continue;
+        uintptr_t lo = bias + (uintptr_t) p.p_vaddr;
+        uintptr_t hi = lo + (uintptr_t) p.p_memsz;
+        if (r->lo == 0 || lo < r->lo) r->lo = lo;
+        if (hi > r->hi) r->hi = hi;
+        r->segs++;
+    }
+    return 1;
+}
+
+static bool cam_rt_addr_ok(uintptr_t addr, size_t len) {
+    if (addr == 0 || len == 0) return false;
+    CamRtRanges r;
+    memset(&r, 0, sizeof(r));
+    dl_iterate_phdr(cam_rt_range_cb, &r);
+    if (r.segs <= 0) return false;
+    return addr >= r.lo && addr + len >= addr && addr + len <= r.hi;
+}
+
+static uint64_t cam_dec_adrp(uint32_t ins, uintptr_t pc) {
+    if ((ins & 0x9f000000u) != 0x90000000u) return 0;
+    int64_t immlo = (int64_t) ((ins >> 29) & 3u);
+    int64_t immhi = (int64_t) ((ins >> 5) & 0x7ffffu);
+    int64_t imm = (immhi << 2) | immlo;
+    if (imm & (1LL << 20)) imm -= (1LL << 21);
+    return (uint64_t) ((pc & ~(uintptr_t) 0xfff) + ((uint64_t) imm << 12));
+}
+
+static bool cam_dec_ldr64(uint32_t ins, uint32_t *rt, uint32_t *rn, uint32_t *imm) {
+    if ((ins & 0xffc00000u) != 0xf9400000u) return false;
+    *imm = ((ins >> 10) & 0xfffu) * 8u;
+    *rn = (ins >> 5) & 31u;
+    *rt = ins & 31u;
+    return true;
+}
+
+static uint64_t cam_dec_bl(uint32_t ins, uintptr_t pc) {
+    if ((ins & 0xfc000000u) != 0x94000000u) return 0;
+    int64_t imm = (int64_t) (ins & 0x03ffffffu);
+    if (imm & 0x02000000) imm -= 0x04000000LL;
+    return (uint64_t) (pc + (uint64_t) (imm << 2));
+}
+
+static const char *cam_known_name(uintptr_t v) {
+    if (v == 0) return "";
+    if (v == g_cam_connect_export) return "Camera::connect";
+    if (v == g_cam_bconnect_export) return "CameraBase::connect";
+    if (v == (uintptr_t) cam_connect_gate) return "OURS-connect";
+    if (v == (uintptr_t) cam_bconnect_gate) return "OURS-bconnect";
+    if (v == (uintptr_t) cam_as_gate) return "OURS-as";
+    if (v == (uintptr_t) cam_tr_gate0) return "OURS-tr0(GCI)";
+    if (v == (uintptr_t) cam_tr_gate1) return "OURS-tr1(compat)";
+    if (v == (uintptr_t) cam_tr_gate2) return "OURS-tr2(num)";
+    for (int i = 0; i < 3; i++) {
+        if (g_cam_trace_old[i] != 0 && v == g_cam_trace_old[i]) return kCamTraceTags[i];
+    }
+    return "";
+}
+
+static void cam_dump_words_at(uintptr_t fn, uintptr_t off, const char *tag, int nw) {
+    uintptr_t a = fn + off;
+    if (!cam_rt_addr_ok(a, (size_t) nw * 4)) return;
+    char buf[460];
+    int p = snprintf(buf, sizeof(buf), "[CAM1] wd %s off=0x%lx", tag, (unsigned long) off);
+    for (int k = 0; k < nw; k++) {
+        uint32_t w = 0;
+        memcpy(&w, (const void *) (a + (size_t) k * 4), 4);
+        int add = snprintf(buf + p, sizeof(buf) - (size_t) p, " %08x", w);
+        if (add <= 0 || p + add >= (int) sizeof(buf) - 1) break;
+        p += add;
+    }
+    cam_note_any(buf);
+}
+
+static void cam_probe_callsite(uintptr_t fn, uintptr_t off, const char *tag) {
+    uintptr_t pc = fn + off;
+    if (!cam_rt_addr_ok(pc, 4)) return;
+    uint32_t ins = 0;
+    memcpy(&ins, (const void *) pc, 4);
+    uint64_t t64 = cam_dec_bl(ins, pc);
+    if (t64 == 0) {
+        char b[200];
+        snprintf(b, sizeof(b), "[CAM1] call %s off=0x%lx ins=%08x notbl", tag,
+                 (unsigned long) off, ins);
+        cam_note_any(b);
+        return;
+    }
+    uintptr_t t = (uintptr_t) t64;
+    uintptr_t slot = 0;
+    uintptr_t val = 0;
+    bool isPlt = false;
+    if (cam_rt_addr_ok(t, 16)) {
+        uint32_t i0 = 0, i1 = 0, i2 = 0;
+        memcpy(&i0, (const void *) t, 4);
+        memcpy(&i1, (const void *) (t + 4), 4);
+        memcpy(&i2, (const void *) (t + 8), 4);
+        uint64_t page = cam_dec_adrp(i0, t);
+        uint32_t rd = i0 & 31u;
+        if (page != 0 && rd >= 16u) {
+            uint32_t rt = 0, rn = 0, imm = 0;
+            if (cam_dec_ldr64(i1, &rt, &rn, &imm) && rn == rd) {
+                slot = (uintptr_t) page + (uintptr_t) imm;
+                isPlt = true;
+            } else if (cam_dec_ldr64(i2, &rt, &rn, &imm) && rn == rd) {
+                slot = (uintptr_t) page + (uintptr_t) imm;
+                isPlt = true;
+            }
+        }
+    }
+    if (isPlt && slot != 0 && cam_rt_addr_ok(slot, 8)) {
+        memcpy(&val, (const void *) slot, 8);
+        char b[420];
+        snprintf(b, sizeof(b),
+                 "[CAM1] call %s off=0x%lx -> 0x%lx PLT slot=0x%lx val=0x%lx %s",
+                 tag, (unsigned long) off, (unsigned long) t, (unsigned long) slot,
+                 (unsigned long) val, cam_known_name((uintptr_t) val));
+        cam_note_any(b);
+    } else {
+        char b[260];
+        snprintf(b, sizeof(b), "[CAM1] call %s off=0x%lx -> 0x%lx direct", tag,
+                 (unsigned long) off, (unsigned long) t);
+        cam_note_any(b);
+    }
+}
+
+static void cam_probe_native_setup_calls(uintptr_t fn) {
+    cam_dump_words_at(fn, 0x11f124, "h_ret1", 12);
+    cam_dump_words_at(fn, 0x165c, "h_attr", 12);
+    cam_dump_words_at(fn, 0x180af4, "p_c8", 8);
+    cam_dump_words_at(fn, 0x180b24, "p_13c", 8);
+    cam_dump_words_at(fn, 0x180b3c, "p_148", 8);
+    cam_dump_words_at(fn, 0x17ed24, "p_114", 8);
+    cam_dump_words_at(fn, 0x180b6c, "p_318", 8);
+    static const uint32_t kOffs[] = {0x98, 0xc8, 0x10c, 0x114, 0x13c, 0x148, 0x1ec, 0x208,
+                                     0x250, 0x2b4, 0x318, 0x3c8, 0x40c, 0x438, 0x464, 0x498,
+                                     0x4c4, 0x578, 0x584, 0x5c0, 0x5e0, 0x604, 0x674};
+    char tag[24];
+    for (size_t i = 0; i < sizeof(kOffs) / sizeof(kOffs[0]); i++) {
+        snprintf(tag, sizeof(tag), "c%lx", (unsigned long) kOffs[i]);
+        cam_probe_callsite(fn, (uintptr_t) kOffs[i], tag);
+    }
+}
+
 
 // ---------------------------------------------------------------- 20261218t: 值扫描 + 归因源探针
 // build s 复测：libandroid_runtime GOT 里 Camera::connect 的 JUMP_SLOT 确实替换成功
@@ -1358,19 +1532,21 @@ static void cam_got_one_rela(const ElfW(Rela) *r, const ElfW(Sym) *symtab, const
     memcpy(&cur, (const void *) slot, sizeof(cur));
     for (int ti = 0; ti < CAM_TRACE_MAX; ti++) {
         if (kCamTraceSyms[ti] == nullptr || strcmp(nm, kCamTraceSyms[ti]) != 0) continue;
-        if (g_cam_trace_origs[ti] != 0) return;
-        uintptr_t stub = cam_trace_stub_for(ti);
-        if (cur != 0 && stub != 0) {
-            g_cam_trace_origs[ti] = cur;
-            if (cam_patch_ptr_slot(slot, stub) == 0) {
-                char tb[420];
+        uintptr_t *oslot = cam_trace_orig_slot(ti);
+        if (oslot == nullptr || *oslot != 0) return;
+        uintptr_t gate = cam_trace_gate_for(ti);
+        if (cur != 0 && gate != 0) {
+            *oslot = cur;
+            g_cam_trace_old[ti] = cur;
+            if (cam_patch_ptr_slot(slot, gate) == 0) {
+                char tb[440];
                 snprintf(tb, sizeof(tb),
-                         "[CAM1] tr hook OK id=%d tag=%s slot=0x%lx old=0x%lx stub=0x%lx",
+                         "[CAM1] tr hook OK id=%d tag=%s slot=0x%lx old=0x%lx gate=0x%lx",
                          ti, kCamTraceTags[ti], (unsigned long) slot, (unsigned long) cur,
-                         (unsigned long) stub);
+                         (unsigned long) gate);
                 cam_note_any(tb);
             } else {
-                g_cam_trace_origs[ti] = 0;
+                *oslot = 0;
                 char tb[300];
                 snprintf(tb, sizeof(tb),
                          "[CAM1] tr hook mprotect FAIL id=%d tag=%s slot=0x%lx errno=%d",

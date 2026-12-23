@@ -1355,3 +1355,49 @@ thunk 的真实目标符号和指令字。
   若 getCameraInfo/compatToNative 返回负值，就是 -1 来源；
 - `[CAM1] nd00..nd31` 机器码 dump：离线转 ELF `.text`（EM_AARCH64）后 `llvm-objdump -d`，
   找 readFromParcel 调用点之后的比较/分支与 `mov w0, #-1` 的返回路径。
+
+## 第三十二层（2026-12-23 10:11 trace 26479，build 20261218v 复测）
+
+- 新构建生效（`[VER] ... 20261218v`，pid 26479 uid 10434）。这次**闪退是诊断探针自己崩的**：
+  - 10:11:25.584 `setup17 enter` → readFromParcel ret=0（`as enter#1 this=0x6d0f71f438
+    parcel=0x6fb30ac1f0 in17=1` / `as leave#1 ret=0`，参数传参已修好）；
+  - 10:11:25.764 `[SIGNAL] sig=11 code=1 addr=0x3dce47b7d28 tid=27682 pc=libblackbox.so+0x2ca1c
+    lr=+0x2ca00`，落在新 tr gate（接地址核对：connect gate=+0x2c968、tr 块=+0x2c9d4、
+    stub0/1/2=+0x2ca4c/58/64、as gate=+0x2ca70，与日志桩地址完全吻合）；
+    `pc=+0x48` 正是 `ldr x17,[x17,x16,lsl#3]`（表索引），`lr=+0x2c` 是 `bl cam_trace_pre`
+    返回点。全程无 `tr ... enter` 日志 → pre 因 x16 传入的 id≥8 直接 return，说明入口 x16
+    不是 0/1/2 而是大指针（很可能是调用方 PLT 里的目标地址）；修复方向：三个 trace 门
+    各自独立、不再经 x16 传 id/不再查表，入口 x16 只作为 ip0 诊断值打出来。
+- 进程正常路径数据照旧：`got scan tag=connect/bconnect/asread hits=0`、`cxx connect` 0 命中、
+  `cxx bconnect` 0 命中；`as readFromParcel ret=0`、`as enter#1 in17=1`。
+- **nd dump 反汇编出 vivo native_setup 主体控制流（相对函数入口偏移，orig=bias+0x187014）**：
+  - 0x04–0x9c：栈帧 0x130、建 AttributionSourceState@sp+0x38（`readFromParcel` 落到这里），
+    `bl 0x165c(env, attrParcel, 1, &attr)` 返回 bool；false → 0xd0 返回 **-22**；
+  - 0xa0–0xcc：`bl 0x180af4(env, compatObj, &compat@sp+0x18)`；ret!=0 → **-22**；
+  - 0x104–0x110：`bl 0x11f124(env, x1)` 返回 bool；**false → 0x2e4 `mov w19,#-1` → 返回 -1**
+    （无 Java 异常，正好对应一直以来的 `ret=-1` 且 `orig-ex=0`）——这是当前 -1 的首要嫌疑；
+  - 0x114–0x13c：`bl 0x17ed24`（返回 w0 作为第二参）→ `bl 0x180b24`
+    `(w0=cameraId, w1=w0, x2=&compat, w3=(forceSlow!=0), x4=&attr, w5=policy; x8=&sp<Camera> sret)`，
+    **形参签名与 `Camera::connect` 完全一致**（6 参 + x8 隐式返回槽）；若走到这里应该命中
+    connect GOT 槽，但全程 0 命中 → 要么在 0x10c 的 bool 检查就回了 -1，要么该调用点
+    不走 0x708a9d5380 那个槽（可能走 CameraBase::connect/本地 thunk）；
+  - 0x140–0x148：`ldr x0,[x29,#0x18]`（sp<Camera>）；null → **-13**；`bl 0x180b3c` 非 0 → **-19**；
+  - 其余：JNI 构造 camera 对象 + 拿到 JavaCameraContext 等（0x150 之后）。
+- 本轮改动（build `20261218w`，纯诊断）：
+  1. `CameraHook.cpp`：① tr 门重写为 `cam_tr_gate0/1/2` 三个完全独立的 asm 门（各自
+     `mov x1,#id`、各自 `adrp+ldr g_cam_trace_orig0/1/2`，删掉 cam_tr_stub* 与 id 表），
+     避开 x16 传参/查表；pre 增 `ip0=` 记录入口 x16；hook 记录 `gate=`、`g_cam_trace_old[3]`；
+  2. 新增 setup17 callsite 探测：首次 setup17 读 0x98/0xc8/0x10c/0x114/0x13c/0x148 等 23 个
+     `bl` 指令，解算目标、识别 PLT（adrp+ldr）取 GOT 槽当前值并按已知地址标注
+     （`call cXX off=.. -> .. PLT slot=.. val=.. NAME` 或 `direct`）；
+  3. dump 关键 helper 开头机器码：`wd h_ret1 off=0x11f124`、`wd h_attr off=0x165c`、
+     `wd p_c8/p_13c/p_148/p_114/p_318`，用于离线确认 0x11f124 是不是权限/可行性检查、0x180b24
+     是哪个 connect 的 PLT。
+  2. `SelfGuardHook.cpp` / `CrashFileReporter.java`：版本 → `20261218w (...; callsite)`。
+
+下次复测看：
+- `tr compatToNative/getCameraInfo/getNumberOfCameras enter#.. in17=1` 是否出现、x0..x5/返回值；
+  出现 `tr compatToNative` 且 next 很快 -1 → -22 分支已过，锁 0x10c；
+- `call c10c off=0x10c ... PLT val=.. NAME`：指向哪个函数；`wd h_ret1` 的机器码看它做什么判断；
+- `call c13c off=0x13c ... PLT slot/val`：connect 调用点实际用哪个槽（是不是 0x708a9d5380 / 或
+  本地 direct / 另一个槽）；如果 val 是 `OURS-connect` 却仍无 `cxx connect`，说明根本没走到 0x13c。
