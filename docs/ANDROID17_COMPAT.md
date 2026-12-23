@@ -1310,3 +1310,48 @@ thunk 的真实目标符号和指令字。
 - `got scan tag=bconnect hits/patched`、`got bhook OK` 与 `cxx bconnect enter#`：验证是否绕过
   `Camera::connect` 走 `CameraBase::connect`；
 - `got other` 放宽后的完整 Camera 重定位列表（含 `CameraBase<Camera>::connect` 槽）。
+
+## 第三十一层（2026-12-23 09:42 trace 18723，build 20261218u 复测）
+
+- 新构建生效（`[VER] ... 20261218u`，pid 18723 uid 10430），无闪退/无 SIGNAL/HANG。失败路径同前：
+  46.232 `setup17 enter id=1` → 探针约 25ms → 46.257 `as enter#1 ... in17=1` / `as leave#1 ret=0`
+  → 46.257 `setup17 id=1 -> ret=-1` → GLThread `finish(CaptureErrorQuit)`；46.279 第二次 -1；
+  47.77–51.02 camselftest `open(0/1)` 全 -1，51.035 compat=null → -22。
+- **GOT 直取 readFromParcel 成功，且归因源反序列化正常**：
+  - `as reloc type=1026 slot=0x708a9d4be8 cur=0x70a0098a50`、`as hook OK ... old=0x70a0098a50 gate=0x6de07ba414`；
+  - as scan 扫到 `libandroid_runtime(5625) / libbinder(1515) / libbinderdebug(91) / libbinder_ndk(476) / libandroid_runtime_lazy(10)`
+    仍 `as sym NOTFOUND`，回退 `use got=0x70a0098a50` 成功；
+  - 手动调 `readFromParcel`：`ret=0 words= 0 28be00004923 0 31 16 6ef32ace50 1 0 0 0 0 6f2301f6d0`
+    （0x4923=18723 pid、0x28be=10430 uid，说明 108 字节 attr Parcel 解析出正确字段）；
+  - gate 命中：`as enter#1 ... in17=1` → `as leave#1 ret=0`；trace 里还有大量 `in17=0` 的 as 调用
+    （readFromParcel 是通用调用，不止 native_setup 用）。
+  - 注意：build u 的 `cam_as_gate` 汇编漏了 `add x0, sp, #16` 就 `bl cam_as_pre`，导致 `as enter`
+    把 `this`/`parcel` 打成了 `0x70a009c3a8` / `0xffffffffffffffff`（其实是 *(this)、*(this+8)
+    内存值，不是入参）；调用本身仍正确（x0/x1 由 `ldp` 恢复），本版已修。
+- **readFromParcel 返回 0 后、native_setup 在 1ms 内直接 return -1，期间无 binder、无 connect**：
+  - `got hook OK slot=0x708a9d5380 old=0x70898b9f18`，但 `got scan tag=connect hits=0 patched=0`，
+    仍 0 条 `cxx connect enter`；
+  - `got other` 放宽到 74 条（全部打印）：只有 `Camera::reconnect` 等，**没有 `CameraBase::connect`
+    的槽**（`patchedB=0`，`expectB=0x70898b9f20`），也没有第二个 connect 槽；
+  - 74 条里有：`CameraBase::getCameraInfo` @slot 0x708a9d5378、`CameraBase::getNumberOfCameras`
+    @0x708a9d5368、`CameraCompatibilityInfo_toNative` @0x708a9d5370、`AudioRecord` ctor、
+    `ICameraService::asInterface` 等；
+  - 46.232–46.257 orig 窗口内 **0 条 ICameraService binder**、无 `orig-ex`，即 vivo 的 native_setup
+    在 readFromParcel 成功之后、Camera::connect 之前本地早退返回 -1。
+
+本轮改动（build `20261218v`，纯诊断）：
+1. `CameraHook.cpp`：
+   - 修 `cam_as_gate`：`stp x0, x1` 后补 `add x0, sp, #16`，`as enter#` 才能打真实入参；
+   - 新增通用 trace gate（`cam_tr_stub0/1/2` + `cam_tr_gate` + `cam_trace_pre/post`，保存 x0–x8+id、
+     表 `g_cam_trace_origs[8]`），挂 3 个 GOT 槽：
+     `CameraBase<Camera>::getCameraInfo`、`CameraCompatibilityInfo_toNative`、
+     `CameraBase<Camera>::getNumberOfCameras`，记 `tr <tag> enter#/leave#`（含 `in17=`、返回 int）；
+   - 首次 setup17 把 orig native_setup 开头 5632 字节按 44 words/行 dump 到 trace：
+     `[CAM1] nd00 ...` ~ `nd31`（32 行），供离线还原反汇编看控制流 / -1 返回点。
+2. `SelfGuardHook.cpp` / `CrashFileReporter.java`：版本 → `20261218v (sigsys-chain; exitgrp-trap; camgot-scan; as-got; nat-dump)`。
+
+下次复测看：
+- `[CAM1] tr getCameraInfo/compatToNative/getNumberOfCameras enter#` 哪些在 `in17=1` 出现、返回值多少；
+  若 getCameraInfo/compatToNative 返回负值，就是 -1 来源；
+- `[CAM1] nd00..nd31` 机器码 dump：离线转 ELF `.text`（EM_AARCH64）后 `llvm-objdump -d`，
+  找 readFromParcel 调用点之后的比较/分支与 `mov w0, #-1` 的返回路径。

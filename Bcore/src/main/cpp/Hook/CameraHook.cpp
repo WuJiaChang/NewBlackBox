@@ -240,6 +240,26 @@ static void cam_scan_camera_symbols();
 static void cam_install_connect_got_probe();
 static void cam_probe_attribution_once(JNIEnv *env, jobject parcel);
 
+// 20261218v: 首次 setup17 把 orig native_setup 前 5632 字节按 44 words/行打到 trace，
+// 离线还原成 ELF .text 反汇编，直接看 readFromParcel 之后的控制流与 return -1 位置。
+static bool g_cam_code_dumped = false;
+static void cam_dump_native_setup_code(uintptr_t fn) {
+    if (g_cam_code_dumped || fn == 0) return;
+    g_cam_code_dumped = true;
+    const uint32_t *w = (const uint32_t *) fn;
+    char buf[512];
+    for (int line = 0; line < 32; line++) {
+        int p = snprintf(buf, sizeof(buf), "[CAM1] nd%02d", line);
+        for (int k = 0; k < 44; k++) {
+            int add = snprintf(buf + p, sizeof(buf) - (size_t) p, " %08x",
+                               w[line * 44 + k]);
+            if (add <= 0 || p + add >= (int) sizeof(buf) - 1) break;
+            p += add;
+        }
+        cam_note_any(buf);
+    }
+}
+
 // ---------------------------------------------------------------- Android 17 (vivo API 37)
 // Java 侧实际签名（trace camenv methods 实测）：
 //   native_setup(java.lang.Object, int, android.content.res.CameraCompatibilityInfo,
@@ -255,6 +275,7 @@ HOOK_JNI(jint, camera_native_setup17, JNIEnv *env, jobject thiz, jobject camera_
     cam_note_obj(env, "setup17 compat", compatInfo);
     cam_note_parcel(env, "setup17 attr", attributionParcel);
     cam_dump_native_parcel(env, "setup17 attrRaw", attributionParcel);
+    cam_dump_native_setup_code((uintptr_t) orig_camera_native_setup17);
     if (!g_cam_sym_scanned) {
         g_cam_sym_scanned = true;
         cam_scan_camera_symbols();
@@ -1069,6 +1090,124 @@ __asm__(
         "  ret\n"
         ".size cam_connect_gate, .-cam_connect_gate\n");
 
+// ---------------------------------------------------------------- 20261218v: 通用调用追踪 + 代码 dump
+// trace 18723（build u）实测：native_setup 里 readFromParcel 被调用且 ret=0（as enter#1 ret=0，
+// 说明归因源反序列化正常），但没有 binder、没有 Camera::connect 命中就立刻 return -1。
+// 本版做两件事定位它在 readFromParcel 之后到底走到哪、从哪返回 -1：
+//  1) 对 libandroid_runtime 里另外三个强相关槽（CameraBase::getCameraInfo /
+//     CameraCompatibilityInfo_toNative / CameraBase::getNumberOfCameras）装通用 trace gate
+//     （保存 x0-x8 + id → 记入参 → 调原函数 → 记返回值）；
+//  2) 首次 setup17 把 orig 函数开头 5632 字节按 32-bit 字打到 trace（`[CAM1] ndXX ...`），
+//     离线还原反汇编，直接看 readFromParcel 之后的控制流和 -1 返回点。
+#define CAM_TRACE_MAX 8
+extern "C" uintptr_t g_cam_trace_origs[CAM_TRACE_MAX] = {0};
+extern "C" void cam_tr_stub0();
+extern "C" void cam_tr_stub1();
+extern "C" void cam_tr_stub2();
+
+static const char *const kCamTraceSyms[CAM_TRACE_MAX] = {
+        "_ZN7android10CameraBaseINS_6CameraENS_12CameraTraitsIS1_EEE13getCameraInfoEiRKNS_7content3res23CameraCompatibilityInfoERKNS5_22AttributionSourceStateEiPNS_8hardware10CameraInfoE",
+        "_ZN7android52android_content_res_CameraCompatibilityInfo_toNativeEP7_JNIEnvP8_jobjectPNS_7content3res23CameraCompatibilityInfoE",
+        "_ZN7android10CameraBaseINS_6CameraENS_12CameraTraitsIS1_EEE18getNumberOfCamerasERKNS_7content22AttributionSourceStateEi",
+        nullptr, nullptr, nullptr, nullptr, nullptr};
+static const char *const kCamTraceTags[CAM_TRACE_MAX] = {
+        "getCameraInfo", "compatToNative", "getNumberOfCameras", "?", "?", "?", "?", "?"};
+static int g_cam_trace_cnt[CAM_TRACE_MAX] = {0};
+
+static uintptr_t cam_trace_stub_for(int ti) {
+    if (ti == 0) return (uintptr_t) cam_tr_stub0;
+    if (ti == 1) return (uintptr_t) cam_tr_stub1;
+    if (ti == 2) return (uintptr_t) cam_tr_stub2;
+    return 0;
+}
+
+extern "C" void cam_trace_pre(uint64_t *f, uint64_t id) {
+    if (id >= CAM_TRACE_MAX) return;
+    int n = __sync_add_and_fetch(&g_cam_trace_cnt[id], 1);
+    if (n <= 24) {
+        char buf[480];
+        snprintf(buf, sizeof(buf),
+                 "[CAM1] tr %s enter#%d x0=0x%lx x1=0x%lx x2=0x%lx x3=0x%lx x4=0x%lx "
+                 "x5=0x%lx tid=%d in17=%d",
+                 kCamTraceTags[id], n, (unsigned long) f[0], (unsigned long) f[1],
+                 (unsigned long) f[2], (unsigned long) f[3], (unsigned long) f[4],
+                 (unsigned long) f[5], (int) syscall(__NR_gettid), g_in_setup17);
+        cam_note_any(buf);
+    }
+}
+
+extern "C" void cam_trace_post(uint64_t *f, uint64_t id) {
+    if (id >= CAM_TRACE_MAX) return;
+    int n = g_cam_trace_cnt[id];
+    if (n <= 24) {
+        char buf[360];
+        snprintf(buf, sizeof(buf), "[CAM1] tr %s leave#%d ret=0x%lx x1=0x%lx tid=%d",
+                 kCamTraceTags[id], n, (unsigned long) f[0], (unsigned long) f[1],
+                 (int) syscall(__NR_gettid));
+        cam_note_any(buf);
+    }
+}
+
+__asm__(
+        ".text\n"
+        ".global cam_tr_gate\n"
+        ".type cam_tr_gate, %function\n"
+        "cam_tr_gate:\n"
+        "  sub sp, sp, #176\n"
+        "  stp x29, x30, [sp, #0]\n"
+        "  mov x29, sp\n"
+        "  stp x0, x1, [sp, #16]\n"
+        "  stp x2, x3, [sp, #32]\n"
+        "  stp x4, x5, [sp, #48]\n"
+        "  stp x6, x7, [sp, #64]\n"
+        "  stp x8, x16, [sp, #80]\n"
+        "  add x0, sp, #16\n"
+        "  mov x1, x16\n"
+        "  bl cam_trace_pre\n"
+        "  ldp x0, x1, [sp, #16]\n"
+        "  ldp x2, x3, [sp, #32]\n"
+        "  ldp x4, x5, [sp, #48]\n"
+        "  ldp x6, x7, [sp, #64]\n"
+        "  ldp x8, x16, [sp, #80]\n"
+        "  adrp x17, g_cam_trace_origs\n"
+        "  add x17, x17, :lo12:g_cam_trace_origs\n"
+        "  ldr x17, [x17, x16, lsl #3]\n"
+        "  cbz x17, 1f\n"
+        "  blr x17\n"
+        "  b 2f\n"
+        "1:\n"
+        "  mov x0, xzr\n"
+        "2:\n"
+        "  stp x0, x1, [sp, #96]\n"
+        "  ldr x1, [sp, #88]\n"
+        "  add x0, sp, #96\n"
+        "  bl cam_trace_post\n"
+        "  ldp x0, x1, [sp, #96]\n"
+        "  ldp x29, x30, [sp], #176\n"
+        "  ret\n"
+        ".size cam_tr_gate, .-cam_tr_gate\n"
+        ".global cam_tr_stub0\n"
+        ".type cam_tr_stub0, %function\n"
+        "cam_tr_stub0:\n"
+        "  bti jc\n"
+        "  mov x16, #0\n"
+        "  b cam_tr_gate\n"
+        ".size cam_tr_stub0, .-cam_tr_stub0\n"
+        ".global cam_tr_stub1\n"
+        ".type cam_tr_stub1, %function\n"
+        "cam_tr_stub1:\n"
+        "  bti jc\n"
+        "  mov x16, #1\n"
+        "  b cam_tr_gate\n"
+        ".size cam_tr_stub1, .-cam_tr_stub1\n"
+        ".global cam_tr_stub2\n"
+        ".type cam_tr_stub2, %function\n"
+        "cam_tr_stub2:\n"
+        "  bti jc\n"
+        "  mov x16, #2\n"
+        "  b cam_tr_gate\n"
+        ".size cam_tr_stub2, .-cam_tr_stub2\n");
+
 // ---------------------------------------------------------------- 20261218t: 值扫描 + 归因源探针
 // build s 复测：libandroid_runtime GOT 里 Camera::connect 的 JUMP_SLOT 确实替换成功
 // （old==导出地址），但 8 次 setup17 全程 0 次 gate 命中、0 条件 binder → 要么
@@ -1116,6 +1255,7 @@ __asm__(
         "  stp x29, x30, [sp, #-48]!\n"
         "  mov x29, sp\n"
         "  stp x0, x1, [sp, #16]\n"
+        "  add x0, sp, #16\n"
         "  bl cam_as_pre\n"
         "  ldp x0, x1, [sp, #16]\n"
         "  adrp x16, g_as_read_orig\n"
@@ -1216,6 +1356,36 @@ static void cam_got_one_rela(const ElfW(Rela) *r, const ElfW(Sym) *symtab, const
     uintptr_t slot = bias + (uintptr_t) r->r_offset;
     uintptr_t cur = 0;
     memcpy(&cur, (const void *) slot, sizeof(cur));
+    for (int ti = 0; ti < CAM_TRACE_MAX; ti++) {
+        if (kCamTraceSyms[ti] == nullptr || strcmp(nm, kCamTraceSyms[ti]) != 0) continue;
+        if (g_cam_trace_origs[ti] != 0) return;
+        uintptr_t stub = cam_trace_stub_for(ti);
+        if (cur != 0 && stub != 0) {
+            g_cam_trace_origs[ti] = cur;
+            if (cam_patch_ptr_slot(slot, stub) == 0) {
+                char tb[420];
+                snprintf(tb, sizeof(tb),
+                         "[CAM1] tr hook OK id=%d tag=%s slot=0x%lx old=0x%lx stub=0x%lx",
+                         ti, kCamTraceTags[ti], (unsigned long) slot, (unsigned long) cur,
+                         (unsigned long) stub);
+                cam_note_any(tb);
+            } else {
+                g_cam_trace_origs[ti] = 0;
+                char tb[300];
+                snprintf(tb, sizeof(tb),
+                         "[CAM1] tr hook mprotect FAIL id=%d tag=%s slot=0x%lx errno=%d",
+                         ti, kCamTraceTags[ti], (unsigned long) slot, errno);
+                cam_note_any(tb);
+            }
+        } else {
+            char tb[300];
+            snprintf(tb, sizeof(tb),
+                     "[CAM1] tr hook SKIP id=%d tag=%s slot=0x%lx type=%u cur=0x%lx",
+                     ti, kCamTraceTags[ti], (unsigned long) slot, type, (unsigned long) cur);
+            cam_note_any(tb);
+        }
+        return;
+    }
     // 20261218u: readFromParcel 在 libandroid_runtime 的 JMPREL 里明明有解析好的槽
     // （trace 29620: slot=0x708a9d4be8 cur=0x70a0098a50），但按 ELF dynsym 反查符号失败
     // （asSym=0x0）。这里直接认重定位符号名，把槽里已解析的 cur 当函数地址，记下并
