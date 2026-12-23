@@ -259,13 +259,14 @@ HOOK_JNI(jint, camera_native_setup17, JNIEnv *env, jobject thiz, jobject camera_
         g_cam_sym_scanned = true;
         cam_scan_camera_symbols();
     }
-    if (!g_cam_as_probe_done) {
-        g_cam_as_probe_done = true;
-        cam_probe_attribution_once(env, attributionParcel);
-    }
+    // 20261218u: got 探针先跑——readFromParcel 的已解析地址要从它的重定位槽里取
     if (!g_cam_got_tried) {
         g_cam_got_tried = true;
         cam_install_connect_got_probe();
+    }
+    if (!g_cam_as_probe_done) {
+        g_cam_as_probe_done = true;
+        cam_probe_attribution_once(env, attributionParcel);
     }
     g_in_setup17++;
     jint ret = orig_camera_native_setup17(env, thiz, camera_this, cameraId, compatInfo,
@@ -723,6 +724,7 @@ static void init_cam_tx_spy() {
 //  - [CAM1] cthunk 解码 BTI 前缀 + B/BL thunk 的真实内部目标地址（[bti c; b tgt]），
 //    并解析目标命中的最近动态符号，后续再决定安全探测方式。
 static uintptr_t g_cam_connect_export = 0;
+static uintptr_t g_cam_bconnect_export = 0;
 static uintptr_t g_cam_as_read_addr = 0;
 
 static int cam_sym_scan_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
@@ -802,6 +804,11 @@ static int cam_sym_scan_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
                    "_ZN7android6Camera7connectEiiRKNS_7content3res23CameraCompatibilityInfoEbRKNS1_22AttributionSourceStateEi")
             == 0) {
             g_cam_connect_export = (uintptr_t) addr;
+        }
+        if (strcmp(name,
+                   "_ZN7android10CameraBaseINS_6CameraENS_12CameraTraitsIS1_EEE7connectEiiRKNS_7content3res23CameraCompatibilityInfoEbRKNS5_22AttributionSourceStateEi")
+            == 0) {
+            g_cam_bconnect_export = (uintptr_t) addr;
         }
         uint32_t i0 = 0, i1 = 0;
         if (s.st_value != 0 && s.st_size >= 4) {
@@ -906,9 +913,94 @@ static void cam_scan_camera_symbols() {
 #endif
 extern "C" uintptr_t g_cam_connect_orig = 0;
 extern "C" void cam_connect_gate();
+extern "C" uintptr_t g_cam_bconnect_orig = 0;
+extern "C" void cam_bconnect_gate();
 
 static int g_cam_connect_entries = 0;
 static int g_cam_connect_leaves = 0;
+static int g_cam_bconnect_entries = 0;
+static int g_cam_bconnect_leaves = 0;
+
+static int cam_patch_ptr_slot(uintptr_t slot, uintptr_t val) {
+    long pgsz = sysconf(_SC_PAGESIZE);
+    if (pgsz <= 0) pgsz = 4096;
+    uintptr_t pg = slot & ~((uintptr_t) pgsz - 1);
+    if (mprotect((void *) pg, (size_t) pgsz, PROT_READ | PROT_WRITE) != 0) return -1;
+    memcpy((void *) slot, &val, sizeof(val));
+    __sync_synchronize();
+    return 0;
+}
+
+// 20261218u: CameraBase<Camera>::connect 与 Camera::connect 同签名（6 参 + x8 sret），
+// 但不同入口/不同 orig；单独给它一套 gate，确认 native_setup 是否绕过 Camera::connect
+// 直接调 CameraBase::connect。
+extern "C" void cam_bconnect_pre(uint64_t *f) {
+    int n = __sync_add_and_fetch(&g_cam_bconnect_entries, 1);
+    if (n <= 48) {
+        char buf[520];
+        snprintf(buf, sizeof(buf),
+                 "[CAM1] cxx bconnect enter#%d x0=%ld x1=0x%lx x2=0x%lx x3=0x%lx x4=0x%lx "
+                 "x5=0x%lx x8=0x%lx tid=%d in17=%d",
+                 n, (long) f[0], (unsigned long) f[1], (unsigned long) f[2],
+                 (unsigned long) f[3], (unsigned long) f[4], (unsigned long) f[5],
+                 (unsigned long) f[8], (int) syscall(__NR_gettid), g_in_setup17);
+        cam_note_any(buf);
+    }
+}
+
+extern "C" void cam_bconnect_post(uint64_t *f) {
+    int n = __sync_add_and_fetch(&g_cam_bconnect_leaves, 1);
+    uint64_t sret = f[8];
+    uint64_t camObj = 0;
+    if (sret >= 0x1000 && sret < 0x0000800000000000ULL) {
+        memcpy(&camObj, (const void *) (uintptr_t) sret, sizeof(camObj));
+    }
+    if (n <= 48) {
+        char buf[340];
+        snprintf(buf, sizeof(buf),
+                 "[CAM1] cxx bconnect leave#%d x0=0x%lx sret=0x%lx spCam=0x%lx tid=%d",
+                 n, (unsigned long) f[0], (unsigned long) sret, (unsigned long) camObj,
+                 (int) syscall(__NR_gettid));
+        cam_note_any(buf);
+    }
+}
+
+__asm__(
+        ".text\n"
+        ".global cam_bconnect_gate\n"
+        ".type cam_bconnect_gate, %function\n"
+        "cam_bconnect_gate:\n"
+        "  bti jc\n"
+        "  stp x29, x30, [sp, #-112]!\n"
+        "  mov x29, sp\n"
+        "  stp x0, x1, [sp, #16]\n"
+        "  stp x2, x3, [sp, #32]\n"
+        "  stp x4, x5, [sp, #48]\n"
+        "  stp x6, x7, [sp, #64]\n"
+        "  stp x8, xzr, [sp, #80]\n"
+        "  add x0, sp, #16\n"
+        "  bl cam_bconnect_pre\n"
+        "  ldp x0, x1, [sp, #16]\n"
+        "  ldp x2, x3, [sp, #32]\n"
+        "  ldp x4, x5, [sp, #48]\n"
+        "  ldp x6, x7, [sp, #64]\n"
+        "  ldr x8, [sp, #80]\n"
+        "  adrp x16, g_cam_bconnect_orig\n"
+        "  ldr x16, [x16, :lo12:g_cam_bconnect_orig]\n"
+        "  cbz x16, 1f\n"
+        "  blr x16\n"
+        "  stp x0, x1, [sp, #16]\n"
+        "  add x0, sp, #16\n"
+        "  bl cam_bconnect_post\n"
+        "  ldp x0, x1, [sp, #16]\n"
+        "  b 2f\n"
+        "1:\n"
+        "  mov x0, xzr\n"
+        "2:\n"
+        "  ldp x29, x30, [sp], #112\n"
+        "  ret\n"
+        ".size cam_bconnect_gate, .-cam_bconnect_gate\n");
+
 
 extern "C" void cam_connect_pre(uint64_t *f) {
     int n = __sync_add_and_fetch(&g_cam_connect_entries, 1);
@@ -928,7 +1020,7 @@ extern "C" void cam_connect_post(uint64_t *f) {
     int n = __sync_add_and_fetch(&g_cam_connect_leaves, 1);
     uint64_t sret = f[8];
     uint64_t camObj = 0;
-    if (sret >= 0x1000) {
+    if (sret >= 0x1000 && sret < 0x0000800000000000ULL) {
         memcpy(&camObj, (const void *) (uintptr_t) sret, sizeof(camObj));
     }
     if (n <= 48) {
@@ -1092,10 +1184,12 @@ static void cam_scan_patch_segments(const struct dl_phdr_info *info, CamScanCtx 
 struct CamGotCtx {
     uintptr_t orig_fn;
     uintptr_t expect;
+    uintptr_t expect_b;
     int found_module;
     int cam_relocs;
     int logged;
     int patched;
+    int patched_b;
 };
 
 static bool cam_module_owns(const struct dl_phdr_info *info, uintptr_t addr) {
@@ -1119,63 +1213,120 @@ static void cam_got_one_rela(const ElfW(Rela) *r, const ElfW(Sym) *symtab, const
     const ElfW(Sym) &s = symtab[symi];
     if (s.st_name == 0 || s.st_name > (1u << 20)) return;
     const char *nm = strtab + s.st_name;
-    // 20261218t: 顺带列出模块里所有 Camera / Attribution 相关重定位（不只看 connect），
-    // 便于确认 libandroid_runtime 是否还导入了 getCameraInfo / AttributionSourceState 等。
-    bool isCamConn = strstr(nm, "Camera") != nullptr && strstr(nm, "connect") != nullptr;
-    if (!isCamConn) {
-        if (ctx->logged < 40 &&
-            (strstr(nm, "Camera") != nullptr || strstr(nm, "Attribution") != nullptr)) {
-            ctx->logged++;
-            uintptr_t sl = bias + (uintptr_t) r->r_offset;
-            uintptr_t cv = 0;
-            memcpy(&cv, (const void *) sl, sizeof(cv));
-            char ob[420];
-            snprintf(ob, sizeof(ob),
-                     "[CAM1] got other type=%u slot=0x%lx cur=0x%lx sym=%.130s",
-                     type, (unsigned long) sl, (unsigned long) cv, nm);
-            cam_note_any(ob);
+    uintptr_t slot = bias + (uintptr_t) r->r_offset;
+    uintptr_t cur = 0;
+    memcpy(&cur, (const void *) slot, sizeof(cur));
+    // 20261218u: readFromParcel 在 libandroid_runtime 的 JMPREL 里明明有解析好的槽
+    // （trace 29620: slot=0x708a9d4be8 cur=0x70a0098a50），但按 ELF dynsym 反查符号失败
+    // （asSym=0x0）。这里直接认重定位符号名，把槽里已解析的 cur 当函数地址，记下并
+    // 把该槽换成 cam_as_gate，不再依赖符号表扫描。
+    bool isAsRead = strstr(nm, "AttributionSourceState") != nullptr
+                    && strstr(nm, "readFromParcel") != nullptr;
+    if (isAsRead) {
+        char ab[460];
+        snprintf(ab, sizeof(ab),
+                 "[CAM1] as reloc type=%u slot=0x%lx cur=0x%lx sym=%.120s",
+                 type, (unsigned long) slot, (unsigned long) cur, nm);
+        cam_note_any(ab);
+        if (cur != 0) {
+            if (g_cam_as_read_addr == 0) g_cam_as_read_addr = cur;
+            if (cur == g_cam_as_read_addr && g_as_read_orig == 0) {
+                g_as_read_orig = cur;
+                if (cam_patch_ptr_slot(slot, (uintptr_t) cam_as_gate) == 0) {
+                    char pb[380];
+                    snprintf(pb, sizeof(pb),
+                             "[CAM1] as hook OK slot=0x%lx old=0x%lx gate=0x%lx",
+                             (unsigned long) slot, (unsigned long) cur,
+                             (unsigned long) (uintptr_t) cam_as_gate);
+                    cam_note_any(pb);
+                } else {
+                    char eb[260];
+                    snprintf(eb, sizeof(eb), "[CAM1] as hook mprotect FAIL errno=%d slot=0x%lx",
+                             errno, (unsigned long) slot);
+                    cam_note_any(eb);
+                }
+            }
         }
         return;
     }
     bool isWant = strcmp(nm, want) == 0;
-    if (isWant && ctx->patched) return;
-    ctx->cam_relocs++;
-    uintptr_t slot = bias + (uintptr_t) r->r_offset;
-    uintptr_t cur = 0;
-    memcpy(&cur, (const void *) slot, sizeof(cur));
-    if (isWant && ctx->patched == 0 && ctx->expect != 0 && cur == ctx->expect) {
-        long pgsz = sysconf(_SC_PAGESIZE);
-        if (pgsz <= 0) pgsz = 4096;
-        uintptr_t pg = slot & ~((uintptr_t) pgsz - 1);
-        int pr = mprotect((void *) pg, (size_t) pgsz, PROT_READ | PROT_WRITE);
-        if (pr == 0) {
+    bool isWantB = strstr(nm, "CameraBase") != nullptr
+                   && strcmp(nm,
+                             "_ZN7android10CameraBaseINS_6CameraENS_12CameraTraitsIS1_EEE7connectEiiRKNS_7content3res23CameraCompatibilityInfoEbRKNS5_22AttributionSourceStateEi")
+                      == 0;
+    if (isWant) {
+        if (ctx->patched) return;
+        ctx->cam_relocs++;
+        if (ctx->expect != 0 && cur == ctx->expect) {
             g_cam_connect_orig = cur;
-            __sync_synchronize();
-            uintptr_t gv = (uintptr_t) cam_connect_gate;
-            memcpy((void *) slot, &gv, sizeof(gv));
-            __sync_synchronize();
-            ctx->patched = 1;
+            if (cam_patch_ptr_slot(slot, (uintptr_t) cam_connect_gate) == 0) {
+                ctx->patched = 1;
+                char b[460];
+                snprintf(b, sizeof(b),
+                         "[CAM1] got hook OK slot=0x%lx old=0x%lx gate=0x%lx sym=%.110s",
+                         (unsigned long) slot, (unsigned long) cur,
+                         (unsigned long) (uintptr_t) cam_connect_gate, nm);
+                cam_note_any(b);
+            } else {
+                char eb[300];
+                snprintf(eb, sizeof(eb), "[CAM1] got hook mprotect FAIL errno=%d slot=0x%lx",
+                         errno, (unsigned long) slot);
+                cam_note_any(eb);
+            }
+        } else if (ctx->logged < 10) {
+            ctx->logged++;
             char b[460];
             snprintf(b, sizeof(b),
-                     "[CAM1] got hook OK slot=0x%lx old=0x%lx gate=0x%lx sym=%.110s",
-                     (unsigned long) slot, (unsigned long) cur, (unsigned long) gv, nm);
+                     "[CAM1] got reloc want type=%u slot=0x%lx cur=0x%lx matchExpect=%d sym=%.110s",
+                     type, (unsigned long) slot, (unsigned long) cur,
+                     (ctx->expect != 0 && cur == ctx->expect) ? 1 : 0, nm);
             cam_note_any(b);
-            return;
         }
-        char eb[300];
-        snprintf(eb, sizeof(eb), "[CAM1] got hook mprotect FAIL errno=%d slot=0x%lx",
-                 errno, (unsigned long) slot);
-        cam_note_any(eb);
         return;
     }
-    if (ctx->logged < 10) {
+    if (isWantB) {
+        if (ctx->patched_b) return;
+        ctx->cam_relocs++;
+        if (ctx->expect_b != 0 && cur == ctx->expect_b) {
+            g_cam_bconnect_orig = cur;
+            if (cam_patch_ptr_slot(slot, (uintptr_t) cam_bconnect_gate) == 0) {
+                ctx->patched_b = 1;
+                char b[460];
+                snprintf(b, sizeof(b),
+                         "[CAM1] got bhook OK slot=0x%lx old=0x%lx gate=0x%lx sym=%.110s",
+                         (unsigned long) slot, (unsigned long) cur,
+                         (unsigned long) (uintptr_t) cam_bconnect_gate, nm);
+                cam_note_any(b);
+            } else {
+                char eb[300];
+                snprintf(eb, sizeof(eb), "[CAM1] got bhook mprotect FAIL errno=%d slot=0x%lx",
+                         errno, (unsigned long) slot);
+                cam_note_any(eb);
+            }
+        } else {
+            char b[460];
+            snprintf(b, sizeof(b),
+                     "[CAM1] got reloc bconnect type=%u slot=0x%lx cur=0x%lx expect=0x%lx sym=%.110s",
+                     type, (unsigned long) slot, (unsigned long) cur,
+                     (unsigned long) ctx->expect_b, nm);
+            cam_note_any(b);
+        }
+        return;
+    }
+    // 20261218t: 顺带列出模块里所有 Camera / Attribution 相关重定位（不只看 connect），
+    // 20261218u: 上限 40→100，且 Camera*connect* / getCameraInfo 不受限，便于看
+    // CameraBase::connect、getCameraInfo 等是否也有独立槽。
+    bool isCamInteresting = strstr(nm, "Camera") != nullptr && strstr(nm, "connect") != nullptr;
+    bool isAttrib = strstr(nm, "Attribution") != nullptr;
+    bool isCam = strstr(nm, "Camera") != nullptr;
+    bool forceLog = isCamInteresting || strstr(nm, "getCameraInfo") != nullptr;
+    if ((isCam || isAttrib) && (forceLog || ctx->logged < 100)) {
         ctx->logged++;
-        char b[460];
-        snprintf(b, sizeof(b),
-                 "[CAM1] got reloc %s type=%u slot=0x%lx cur=0x%lx matchExpect=%d sym=%.110s",
-                 isWant ? "want" : "cam", type, (unsigned long) slot, (unsigned long) cur,
-                 (ctx->expect != 0 && cur == ctx->expect) ? 1 : 0, nm);
-        cam_note_any(b);
+        char ob[420];
+        snprintf(ob, sizeof(ob),
+                 "[CAM1] got other type=%u slot=0x%lx cur=0x%lx sym=%.130s",
+                 type, (unsigned long) slot, (unsigned long) cur, nm);
+        cam_note_any(ob);
     }
 }
 
@@ -1258,11 +1409,25 @@ static int cam_got_hook_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
         sc.expect = ctx->expect;
         sc.gate = (uintptr_t) cam_connect_gate;
         cam_scan_patch_segments(info, &sc, "connect");
+        if (sc.patched > 0 && g_cam_connect_orig == 0) g_cam_connect_orig = ctx->expect;
         ctx->patched += sc.patched;
         char sb[260];
         snprintf(sb, sizeof(sb), "[CAM1] got scan tag=connect hits=%d patched=%d", sc.hits,
                  sc.patched);
         cam_note_any(sb);
+    }
+    if (ctx->expect_b != 0) {
+        CamScanCtx scb;
+        memset(&scb, 0, sizeof(scb));
+        scb.expect = ctx->expect_b;
+        scb.gate = (uintptr_t) cam_bconnect_gate;
+        cam_scan_patch_segments(info, &scb, "bconnect");
+        if (scb.patched > 0 && g_cam_bconnect_orig == 0) g_cam_bconnect_orig = ctx->expect_b;
+        ctx->patched_b += scb.patched;
+        char sbb[260];
+        snprintf(sbb, sizeof(sbb), "[CAM1] got scan tag=bconnect hits=%d patched=%d", scb.hits,
+                 scb.patched);
+        cam_note_any(sbb);
     }
     if (g_cam_as_read_addr != 0) {
         g_as_read_orig = g_cam_as_read_addr;
@@ -1292,10 +1457,14 @@ static void cam_install_connect_got_probe() {
     memset(&ctx, 0, sizeof(ctx));
     ctx.orig_fn = (uintptr_t) orig_camera_native_setup17;
     ctx.expect = g_cam_connect_export;
+    ctx.expect_b = g_cam_bconnect_export;
     dl_iterate_phdr(cam_got_hook_cb, &ctx);
-    char b[220];
-    snprintf(b, sizeof(b), "[CAM1] got done foundMod=%d camRelocs=%d patched=%d logged=%d",
-             ctx.found_module, ctx.cam_relocs, ctx.patched, ctx.logged);
+    char b[260];
+    snprintf(b, sizeof(b),
+             "[CAM1] got done foundMod=%d camRelocs=%d patched=%d patchedB=%d logged=%d "
+             "expectB=0x%lx asAddr=0x%lx",
+             ctx.found_module, ctx.cam_relocs, ctx.patched, ctx.patched_b, ctx.logged,
+             (unsigned long) ctx.expect_b, (unsigned long) g_cam_as_read_addr);
     cam_note_any(b);
 }
 
@@ -1356,6 +1525,12 @@ static int cam_find_as_read_cb(struct dl_phdr_info *info, size_t sz, void *arg) 
         }
     }
     if (cnt == 0 || cnt > 200000) return 0;
+    {
+        char dbb[220];
+        snprintf(dbb, sizeof(dbb), "[CAM1] as scan mod=%.70s syms=%lu", mname,
+                 (unsigned long) cnt);
+        cam_note_any(dbb);
+    }
     for (size_t i = 0; i < cnt; i++) {
         const ElfW(Sym) &s = symtab[i];
         if (s.st_value == 0 || s.st_name == 0 || s.st_name > (1u << 20)) continue;
@@ -1385,7 +1560,16 @@ static void cam_probe_attribution_once(JNIEnv *env, jobject parcel) {
     CamAsFindCtx c;
     memset(&c, 0, sizeof(c));
     dl_iterate_phdr(cam_find_as_read_cb, &c);
-    g_cam_as_read_addr = c.addr;
+    // 20261218u: dynsym 扫描不可靠，优先用 libandroid_runtime JMPREL 槽里已解析的地址
+    if (c.addr == 0 && g_cam_as_read_addr != 0) {
+        c.addr = g_cam_as_read_addr;
+        char fb[220];
+        snprintf(fb, sizeof(fb), "[CAM1] as sym NOTFOUND use got=0x%lx",
+                 (unsigned long) c.addr);
+        cam_note_any(fb);
+    } else if (g_cam_as_read_addr == 0 && c.addr != 0) {
+        g_cam_as_read_addr = c.addr;
+    }
     if (c.addr == 0) {
         cam_note_any("[CAM1] as readFromParcel NOTFOUND");
         return;

@@ -1265,3 +1265,48 @@ thunk 的真实目标符号和指令字。
   AttributionSourceState 在本机 native 反序列化失败——那就是 -1/-EPERM 的来源（vivo 没抛异常）；
   若为 0，则归因源没问题，继续看 `as enter/leave` 是否在 setup17 内被调；
 - `[CAM1] got other ...`：确认 libandroid_runtime 是否还引用了其它 Camera/Attribution 符号。
+
+## 第三十层（2026-12-23 09:17 trace 29620，build 20261218t 复测）
+
+- 新构建 `20261218t` 生效（`[VER] ... 20261218t`），仍无闪退（0 SIGNAL/EXITGRP；唯一 SIGACT 是
+  Bugly 装 signal handler 的 `SIGNAL-REARM`）。失败路径无变化：17.713/17.766 两次 `setup17 id=1`
+  → `ret=-1` → GLThread `finish(CaptureErrorQuit)` → `pause/stop/destroy(EnvUnsafeQuit)`；
+  03.2–04.3 camselftest 4 次 `open(0/1)` 仍全 `Unknown camera error`，06.5 hostctx 同。
+- **`AttributionSourceState::readFromParcel` 确实在 libandroid_runtime 的 JMPREL 里，且有已解析槽**：
+  - `got other type=1026 slot=0x708a9d4be8 cur=0x70a0098a50
+    sym=_ZN7android7content22AttributionSourceState14readFromParcelEPKNS_6ParcelE`；
+  - 但 dynsym 反查失败：`as readFromParcel NOTFOUND`、`asSym=0x0`（连 `as scan mod=..` 都没打出来，
+    说明 libbinder/libandroid_runtime 的 dynsym 扫描要么没匹配到模块、要么符号不是模块内定义；
+    已解析槽值 0x70a0098a50 来自链接期，不在扫描结果里）。
+  - 因此 build t 的两条归因源探针都没跑：没有 `as readFromParcel ret=..`，也没有 `as enter/leave`。
+- **connect 仍是 0 命中**：`got hook OK slot=0x708a9d5380 old=0x70898b9f18`（成功），
+  `got scan tag=connect hits=0 patched=0`（唯一槽已被 JUMP_SLOT hook 换掉，其它段无同值槽），
+  `got done foundMod=1 camRelocs=2 patched=1 logged=40` —— 注意 `logged=40` 撞上限，后面的
+  `Camera`/`Attribution` 重定位（含可能的 `CameraBase<Camera>::connect` 槽）没打出来。
+- 结论缩减为两点：① attr 反序列化是否失败（`readFromParcel` 返回非 0）——本版未测到；
+  ② native_setup 是否改调 `CameraBase<Camera>::connect`（`csym` 里它与 `Camera::connect` 同签名，
+  导出 0x70898b9f20 → 0x65aa8）或别的本地早退。
+
+本轮改动（build `20261218u`，纯诊断，只写数据页/不碰代码页）：
+1. `CameraHook.cpp`：
+   - `cam_got_one_rela` 直接认重定位符号名：`AttributionSourceState`+`readFromParcel` 时记录
+     `[CAM1] as reloc type=.. slot=.. cur=.. sym=..`，把 `cur` 当函数地址存入 `g_cam_as_read_addr`
+     （不再依赖 dynsym 扫描），并就地 `cam_patch_ptr_slot` 把该槽换成 `cam_as_gate`（记
+     `as hook OK slot=.. old=.. gate=..`）；`cam_probe_attribution_once` 在扫描失败时回退用
+     `g_cam_as_read_addr`；setup17 里 got 探针先于 attr 探针执行；
+   - 新增 `CameraBase<Camera>::connect` 独立 gate（`cam_bconnect_gate` + `g_cam_bconnect_orig`
+     + `bconnect enter#/leave#` 日志），在 `csym` 里同时记录其导出地址
+     `g_cam_bconnect_export`，在 GOT 重定位里按符号名精确匹配、按值扫描补漏
+     （`got bhook OK` / `got scan tag=bconnect`）；`connect` 的 sret 解引用加地址上限保护；
+   - `as scan mod=.. syms=..` 日志补上扫描模块/符号数；`got done` 追加 `patchedB/expectB/asAddr`；
+     `got other` 上限 40→100 且 `Camera*connect*`/`getCameraInfo` 不受限。
+2. `SelfGuardHook.cpp` / `CrashFileReporter.java`：版本 → `20261218u (sigsys-chain; exitgrp-trap; camgot-scan; as-got)`。
+
+下次复测看：
+- `[CAM1] as reloc` / `as hook OK` 是否出现；`as readFromParcel ret=` 是否非 0
+  （非 0 → 归因源解析失败就是 -1 根源；0 → 看是否出现 `as enter#/as leave#` 及返回值）；
+- `as enter# in17=1` 有没有：有 enter 无 leave 说明卡在反序列化；0 条说明 native_setup 连
+  `readFromParcel` 都没调（那就不是归因源解析问题）；
+- `got scan tag=bconnect hits/patched`、`got bhook OK` 与 `cxx bconnect enter#`：验证是否绕过
+  `Camera::connect` 走 `CameraBase::connect`；
+- `got other` 放宽后的完整 Camera 重定位列表（含 `CameraBase<Camera>::connect` 槽）。
