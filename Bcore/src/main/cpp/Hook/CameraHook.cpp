@@ -295,8 +295,10 @@ HOOK_JNI(jint, camera_native_setup17, JNIEnv *env, jobject thiz, jobject camera_
     if (!g_cam_call_probe_done) {
         g_cam_call_probe_done = true;
         cam_probe_native_setup_calls((uintptr_t) orig_camera_native_setup17);
-        cam_hret1_java_fix(env, thiz);
     }
+    // 20261218z: trace 926 实测置 true 后 setup17 首次 ret=0（Camera::connect/binder 全通），
+    // 但第二次 open 是新的 Java Camera 对象，字段又变回 false → 每次进入都置一次。
+    cam_hret1_java_fix(env, thiz);
     g_in_setup17++;
     jint ret = orig_camera_native_setup17(env, thiz, camera_this, cameraId, compatInfo,
                                           forceSlowJpeg, attributionParcel, devicePolicy);
@@ -1467,41 +1469,54 @@ static void cam_force_hret1(uintptr_t fn) {
     cam_note_any(b);
 }
 
-// 通过 JNI 正常把 h_ret1 检查的 boolean 字段置 true（优先），字段拿不到再退回代码补丁。
+// 通过 JNI 正常把 h_ret1 检查的 boolean 字段（vivo: mHasPermission）置 true（优先），字段拿不到再退回代码补丁。
+// 20261218z: 改为每次 setup17 调用（字段是每 Camera 实例一份，新建对象默认 false）。
 static void cam_hret1_java_fix(JNIEnv *env, jobject thiz) {
+    static bool s_ready = false;
+    static bool s_broken = false;
+    static char s_name[112];
+    static char s_sig[64];
+    static int s_cnt = 0;
     if (env == nullptr || thiz == nullptr) return;
     uintptr_t fn = (uintptr_t) orig_camera_native_setup17;
-    char name[112], sig[64];
-    if (!cam_hret1_decode_field(fn, name, sizeof(name), sig, sizeof(sig))) {
-        cam_note_any("[CAM1] h_ret1 field empty -> code patch fallback");
-        cam_force_hret1(fn);
-        return;
+    if (!s_ready && !s_broken) {
+        if (!cam_hret1_decode_field(fn, s_name, sizeof(s_name), s_sig, sizeof(s_sig))) {
+            s_broken = true;
+            cam_note_any("[CAM1] h_ret1 field empty -> code patch fallback");
+            cam_force_hret1(fn);
+        } else {
+            s_ready = true;
+        }
     }
+    if (!s_ready) return;
     jclass cls = env->GetObjectClass(thiz);
     if (cls == nullptr) {
         env->ExceptionClear();
-        cam_note_any("[CAM1] h_ret1 GetObjectClass FAIL -> code patch fallback");
-        cam_force_hret1(fn);
+        cam_note_any("[CAM1] h_ret1 GetObjectClass FAIL");
         return;
     }
-    jfieldID fid = env->GetFieldID(cls, name, sig);
+    jfieldID fid = env->GetFieldID(cls, s_name, s_sig);
     if (env->ExceptionCheck()) {
         jthrowable ex = env->ExceptionOccurred();
         env->ExceptionClear();
-        cam_note(env, "[CAM1] h_ret1 GetFieldID EX name=%s sig=%s", name, sig);
         if (ex != nullptr) env->DeleteLocalRef(ex);
     }
     if (fid == nullptr) {
         env->DeleteLocalRef(cls);
-        cam_note_any("[CAM1] h_ret1 field NOTFOUND -> code patch fallback");
-        cam_force_hret1(fn);
+        if (!s_broken) {
+            s_broken = true;
+            cam_note_any("[CAM1] h_ret1 field NOTFOUND -> code patch fallback");
+            cam_force_hret1(fn);
+        }
         return;
     }
     jboolean before = env->GetBooleanField(thiz, fid);
-    env->SetBooleanField(thiz, fid, JNI_TRUE);
-    jboolean after = env->GetBooleanField(thiz, fid);
-    cam_note(env, "[CAM1] h_ret1 field SET name=%s sig=%s before=%d after=%d",
-             name, sig, (int) before, (int) after);
+    if (before != JNI_TRUE) env->SetBooleanField(thiz, fid, JNI_TRUE);
+    s_cnt++;
+    if (s_cnt <= 4 || before != JNI_TRUE) {
+        cam_note(env, "[CAM1] h_ret1 fix#%d name=%s before=%d set=1 obj=%p",
+                 s_cnt, s_name, (int) before, (void *) thiz);
+    }
     env->DeleteLocalRef(cls);
 }
 

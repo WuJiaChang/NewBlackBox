@@ -1495,3 +1495,40 @@ thunk 的真实目标符号和指令字。
 - `[CAM1] h_ret1 field SET ... before=0 after=1`（或 `FORCE ret=1`）；
 - 放行后 `setup17 id=1 -> ret=` 是否变成 0；`cxx connect enter#/leave#` 是否终于命中，
   以及 `tr getCameraInfo`/`Camera::connect` 后续是否还有别的早退。
+
+## 第三十五层（2026-12-23 11:27 trace 926，build 20261218y 复测）
+
+- 新构建生效（`[VER] ... 20261218y`，pid 926 uid 10437），无闪退/无 SIGNAL。
+  `HANG` 5 条在 11:27:47–51（`Unsafe#park` 等锁，相机调用之前的主线程等待），与本问题无关。
+- **字段名确认：`mHasPermission`（`Z`）—— `h_ret1` helper 就是 `return thiz.mHasPermission`**：
+  - `h_ret1 field ... name="mHasPermission" sig="Z"`；
+  - `h_ret1 field SET name=mHasPermission sig=Z before=0 after=1`（JNI 置 true）。
+- **置 true 后首次 `setup17` 全链路打通**（11:27:57.395 起）：
+  - `as enter#1 in17=1` → `as leave#1 ret=0`；`tr compatToNative leave ret=0`；
+  - `cxx connect enter#1 x0=1 x1=0x1f ... in17=1` → binder `ICameraService code=4 ret=0`
+    → `cxx connect leave#1 x0=0x5`；
+  - `tr getCameraInfo enter#1 in17=1` → binder `code=3 ret=0` → `leave ret=0`；
+  - **`setup17 id=1 -> ret=0`**（十几版以来第一次成功）；随后预览/参数 binder 全部正常：
+    `ICamera code=13(getParameters) ret=0`、`code=12(setParameters) ret=0`、`code=4(startPreview) ret=0`、
+    `code=3(setPreviewTarget) ret=0`、`code=7 ret=0`。
+- **第二次 `setup17` 仍 -1 的原因：字段只置了一次，而每次 open 都是新的 Java Camera 对象**：
+  - 11:27:57.795 应用再次 `getNumberOfCameras`（新对象）→ 11:27:57.802 第二次 `setup17 enter id=1`
+    → 11:27:57.805 `setup17 id=1 -> ret=-1`（此时无 `h_ret1` 日志，因为 `g_cam_call_probe_done`
+    让 `cam_hret1_java_fix` 只跑一次）；
+  - 该次 -1 后 GLThread `CameraHelper#startPreview:140` → `finish(CaptureErrorQuit)` → 回宿主首页；
+  - 之后 59.3/59.8/60.3/60.8/62.5 等多次 `setup17` 全 -1（compatObj=0 那次 -22），原因相同。
+
+本轮改动（build `20261218z`，从诊断转为候选修复）：
+1. `CameraHook.cpp`：
+   - `cam_hret1_java_fix` 改为**每次 `setup17` 都调用**（移到 `g_cam_call_probe_done` 之外）；
+     字段名/签名只解码一次缓存，每次用传入的 `thiz` 做
+     `GetObjectClass → GetFieldID → GetBooleanField → (false 时) SetBooleanField(true)`，
+     日志 `[CAM1] h_ret1 fix#N name=mHasPermission before=.. set=1 obj=..`（前 4 次或 before!=1 时打）；
+     GetFieldID 失败才回退 `cam_force_hret1`（且只回退一次）。
+2. `SelfGuardHook.cpp` / `CrashFileReporter.java`：版本 → `20261218z (...; hret1-fix; hret1-each)`。
+
+下次复测看：
+- 每次 `setup17 enter` 后都应有 `h_ret1 fix#N ... before=0 set=1`，且 `setup17 -> ret=0`；
+- `cxx connect enter#` 多次命中、`ICamera` 预览链路持续正常，活体页面是否终于停留不退出；
+- 若某些次 `h_ret1 fix` 仍 before=0 但 `setup17` 变 0，则确认字段就是唯一卡点；
+  若偶发仍 -1，再 dump 当次缺少的探针/新早退点。
