@@ -1214,3 +1214,54 @@ thunk 的真实目标符号和指令字。
 - 只有 `got reloc` 无 `hook OK` → 看槽值/符号名/`jmprel` 是否解析；无任何 Camera reloc →
   该模块未直接调 `Camera::connect`（符号不同或 native_setup 没走到）；
 - `foundMod=0` 或 `export addr 0` → 下轮补 `impl` 列表。
+
+## 第二十九层（2026-12-23 09:01 trace 11356，build 20261218s 复测）
+
+- 新构建 `20261218s` 生效（`[VER] ... 20261218s`），本轮不再闪退（无 SIGSEGV/SIGSYS/SIGNAL，
+  `[HANG]` 0，`[EXITTRAP]` armed 12 次、0 `EXITGRP-SYSCALL`）。用户“调摄像头直接失败”=
+  活体连续失败后 OMS 自退：36.705 首次 `setup17 -1` → GLThread `finish(CaptureErrorQuit)`
+  → 36.731 再次 `-1` → pause/stop/destroy（`EnvUnsafeQuit`，36.819）→ 36.869 HomeActivity
+  resume。camselftest（tid 12536）38.2–41.5 又 6 次 `Camera.open`：id 0/1 交替全 -1，
+  末次 compat=null → -22；Camera2 host/guest 后续正常 `onOpened id=0`（41.886 / 42.663）。
+- **GOT 探针（build s）全部生效，但没有命中 gate**：
+  - `got module=/system/lib64/libandroid_runtime.so bias=0x708a6a1000 fnOff=0x187014
+    expect=0x70898b9f18`；
+  - `got relocs jmprel=1 pltrelsz=81192 pltrel=7 rela=0 relasz=0` —— 只有 `DT_JMPREL`，
+    `DT_RELA/DT_RELASZ` 为 0；遍历出 2 条 Camera 相关 JUMP_SLOT：
+    `Camera::connect` @ `0x708a9d5380`、`Camera::reconnect` @ `0x708a9d53f8`；
+  - `got hook OK slot=0x708a9d5380 old=0x70898b9f18 gate=0x6de07aea6c` —— 槽里正是
+    `Camera::connect` 导出 thunk 地址，替换成功；`got done foundMod=1 camRelocs=2 patched=1`；
+  - 但 8 次 setup17 全程 **0 条 `cxx connect enter/leave`**，`in17#` 0 条（窗口内零 binder）。
+    说明：要么 vivo 的 `native_setup` 在调 `Camera::connect` 之前就本地早退返回 -1；
+    要么调用走的是 packed reloc（`DT_ANDROID_RELA`，本版没解析）里的 GLOB_DAT 槽
+    （`-fno-plt` 形态），没被 JUMP_SLOT 遍历命中。
+- 旁证：每次 setup17 之前的 `ICameraService code=1/2`（36.648/36.696、36.726/36.728）
+  属于 Java 侧 vivo 私有预检，和窗口内 -1 无关。`csym` 7 个 vivo 导出符号、`cthunk`
+  dval 与上轮一致（`Camera::connect`→0x62838、`CameraBase::getCameraInfo`→0x66e00、
+  `CameraBase::connect`→0x65aa8）。
+
+本轮改动（build `20261218t`，纯诊断，只读 ELF + 只写数据页，不碰代码页/不补 Dobby）：
+1. `CameraHook.cpp`：
+   - `got relocs` 追加 `androidRela/androidRelaSz/asSym`；`cam_got_one_rela` 对非 connect 的
+     `Camera`/`Attribution` 导入记 `[CAM1] got other type=.. slot=.. cur=.. sym=..`（≤40 条）；
+   - 新增 `cam_scan_patch_segments()`：按值扫描 `libandroid_runtime` 的可读非执行段，把
+     所有等于目标地址的 8 字节槽 `mprotect(RW)` 后写入 gate（最多 12 个），记
+     `[CAM1] got scan tag=connect|asread hits=.. patched=..` 与每个 `scan patch slot=.. off=..`；
+     覆盖 GLOB_DAT/packed reloc/任意指针表里的 `Camera::connect` 槽；
+   - 新增 `AttributionSourceState::readFromParcel` 探针：`cam_find_as_read_cb` 在
+     libbinder/libandroid_runtime 的 `.dynsym` 搜 `AttributionSourceState`+`readFromParcel`
+     记 `[CAM1] as sym <mangled> addr=.. mod=..`；首次 setup17 用自建的 512 字节零初始化
+     对象缓冲直接调一次 `readFromParcel(Parcel*)`，记 `[CAM1] as readFromParcel ret=..
+     words=..` 并 `setDataPosition(0)` 还原；同时把 libandroid_runtime 中值等于该符号
+     地址的槽换成 `cam_as_gate`（`as enter#/as leave# ret=`），验证 native_setup 是否
+     调用它以及返回码。
+2. `SelfGuardHook.cpp` / `CrashFileReporter.java`：版本 → `20261218t (sigsys-chain; exitgrp-trap; camgot-scan)`。
+
+下次复测看：
+- `[CAM1] got scan tag=connect hits=? patched=?`：>0 说明存在 GLOB_DAT 槽；若 patch 了仍无
+  `cxx connect enter`，就基本坐实 native_setup 根本没调到 `Camera::connect`，下一步转向
+  解析 `native_setup` 本体/前置校验；
+- `[CAM1] as readFromParcel ret=..`：非 0（-22/-1 等）说明 Java 写的 108 字节
+  AttributionSourceState 在本机 native 反序列化失败——那就是 -1/-EPERM 的来源（vivo 没抛异常）；
+  若为 0，则归因源没问题，继续看 `as enter/leave` 是否在 setup17 内被调；
+- `[CAM1] got other ...`：确认 libandroid_runtime 是否还引用了其它 Camera/Attribution 符号。

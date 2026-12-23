@@ -235,8 +235,10 @@ static thread_local int g_in_setup17 = 0;
 static int g_in17_logs = 0;
 static bool g_cam_sym_scanned = false;
 static bool g_cam_got_tried = false;
+static bool g_cam_as_probe_done = false;
 static void cam_scan_camera_symbols();
 static void cam_install_connect_got_probe();
+static void cam_probe_attribution_once(JNIEnv *env, jobject parcel);
 
 // ---------------------------------------------------------------- Android 17 (vivo API 37)
 // Java 侧实际签名（trace camenv methods 实测）：
@@ -256,6 +258,10 @@ HOOK_JNI(jint, camera_native_setup17, JNIEnv *env, jobject thiz, jobject camera_
     if (!g_cam_sym_scanned) {
         g_cam_sym_scanned = true;
         cam_scan_camera_symbols();
+    }
+    if (!g_cam_as_probe_done) {
+        g_cam_as_probe_done = true;
+        cam_probe_attribution_once(env, attributionParcel);
     }
     if (!g_cam_got_tried) {
         g_cam_got_tried = true;
@@ -717,6 +723,7 @@ static void init_cam_tx_spy() {
 //  - [CAM1] cthunk 解码 BTI 前缀 + B/BL thunk 的真实内部目标地址（[bti c; b tgt]），
 //    并解析目标命中的最近动态符号，后续再决定安全探测方式。
 static uintptr_t g_cam_connect_export = 0;
+static uintptr_t g_cam_as_read_addr = 0;
 
 static int cam_sym_scan_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
     (void) sz;
@@ -970,6 +977,118 @@ __asm__(
         "  ret\n"
         ".size cam_connect_gate, .-cam_connect_gate\n");
 
+// ---------------------------------------------------------------- 20261218t: 值扫描 + 归因源探针
+// build s 复测：libandroid_runtime GOT 里 Camera::connect 的 JUMP_SLOT 确实替换成功
+// （old==导出地址），但 8 次 setup17 全程 0 次 gate 命中、0 条件 binder → 要么
+// native_setup 根本没走到 connect，要么调用走的是 packed reloc 生成的 GLOB_DAT 槽
+// （DT_RELA=0/RELASZ=0，重定位打包在 DT_ANDROID_RELA 里，本版未解析）。
+// 本版用两条只写数据的路验证：
+//  1) 直接按值扫描 libandroid_runtime 的可读非执行段，把所有等于 Camera::connect 导出
+//     地址的 8 字节槽都换成 gate（覆盖 GLOB_DAT/任意指针表），并顺带 hook
+//     AttributionSourceState::readFromParcel 的槽（记录是否被调、返回什么）；
+//  2) 首次 setup17 时用 dlsym 独立解析的 readFromParcel 地址直接解析一遍 attr Parcel
+//     （自建零初始化对象），看 Java 写出的 108 字节 AttributionSourceState 能否被 native
+//     正常反序列化——若失败，-1 的来源就是归因源解析早退。
+extern "C" uintptr_t g_as_read_orig = 0;
+extern "C" void cam_as_gate();
+
+static int g_as_entries = 0;
+
+extern "C" void cam_as_pre(uint64_t *f) {
+    int n = __sync_add_and_fetch(&g_as_entries, 1);
+    if (n <= 24) {
+        char buf[360];
+        snprintf(buf, sizeof(buf),
+                 "[CAM1] as enter#%d this=0x%lx parcel=0x%lx tid=%d in17=%d",
+                 n, (unsigned long) f[0], (unsigned long) f[1],
+                 (int) syscall(__NR_gettid), g_in_setup17);
+        cam_note_any(buf);
+    }
+}
+
+extern "C" void cam_as_post(uint64_t *f) {
+    int n = g_as_entries;
+    if (n <= 24) {
+        char buf[220];
+        snprintf(buf, sizeof(buf), "[CAM1] as leave#%d ret=%d", n, (int) f[0]);
+        cam_note_any(buf);
+    }
+}
+
+__asm__(
+        ".text\n"
+        ".global cam_as_gate\n"
+        ".type cam_as_gate, %function\n"
+        "cam_as_gate:\n"
+        "  bti jc\n"
+        "  stp x29, x30, [sp, #-48]!\n"
+        "  mov x29, sp\n"
+        "  stp x0, x1, [sp, #16]\n"
+        "  bl cam_as_pre\n"
+        "  ldp x0, x1, [sp, #16]\n"
+        "  adrp x16, g_as_read_orig\n"
+        "  ldr x16, [x16, :lo12:g_as_read_orig]\n"
+        "  cbz x16, 1f\n"
+        "  blr x16\n"
+        "  str w0, [sp, #32]\n"
+        "  add x0, sp, #32\n"
+        "  bl cam_as_post\n"
+        "  ldr w0, [sp, #32]\n"
+        "  b 2f\n"
+        "1:\n"
+        "  mov w0, #-1\n"
+        "2:\n"
+        "  ldp x29, x30, [sp], #48\n"
+        "  ret\n"
+        ".size cam_as_gate, .-cam_as_gate\n");
+
+struct CamScanCtx {
+    uintptr_t expect;
+    uintptr_t gate;
+    int hits;
+    int patched;
+};
+
+static void cam_scan_patch_segments(const struct dl_phdr_info *info, CamScanCtx *sc,
+                                    const char *tag) {
+    uintptr_t bias = (uintptr_t) info->dlpi_addr;
+    long pgsz = sysconf(_SC_PAGESIZE);
+    if (pgsz <= 0) pgsz = 4096;
+    for (int i = 0; i < info->dlpi_phnum && sc->patched < 12; i++) {
+        const ElfW(Phdr) &p = info->dlpi_phdr[i];
+        if (p.p_type != PT_LOAD) continue;
+        if ((p.p_flags & PF_R) == 0 || (p.p_flags & PF_X) != 0) continue;
+        if (p.p_memsz == 0 || p.p_memsz > (64u << 20)) continue;
+        uintptr_t lo = bias + (uintptr_t) p.p_vaddr;
+        uintptr_t hi = lo + (uintptr_t) p.p_memsz;
+        uintptr_t a = (lo + 7) & ~(uintptr_t) 7;
+        for (; a + 8 <= hi && sc->patched < 12; a += 8) {
+            uintptr_t v = 0;
+            memcpy(&v, (const void *) a, sizeof(v));
+            if (v != sc->expect) continue;
+            sc->hits++;
+            uintptr_t pg = a & ~((uintptr_t) pgsz - 1);
+            size_t len = (size_t) ((((a + 8) - pg) + (uintptr_t) pgsz - 1) & ~((uintptr_t) pgsz - 1));
+            int pr = mprotect((void *) pg, len, PROT_READ | PROT_WRITE);
+            if (pr != 0) {
+                char eb[240];
+                snprintf(eb, sizeof(eb),
+                         "[CAM1] got scan mprotect FAIL tag=%s errno=%d slot=0x%lx",
+                         tag, errno, (unsigned long) a);
+                cam_note_any(eb);
+                continue;
+            }
+            memcpy((void *) a, &sc->gate, sizeof(sc->gate));
+            __sync_synchronize();
+            sc->patched++;
+            char hb[240];
+            snprintf(hb, sizeof(hb), "[CAM1] got scan patch tag=%s slot=0x%lx off=0x%lx",
+                     tag, (unsigned long) a, (unsigned long) (a - bias));
+            cam_note_any(hb);
+        }
+    }
+}
+
 struct CamGotCtx {
     uintptr_t orig_fn;
     uintptr_t expect;
@@ -1000,7 +1119,24 @@ static void cam_got_one_rela(const ElfW(Rela) *r, const ElfW(Sym) *symtab, const
     const ElfW(Sym) &s = symtab[symi];
     if (s.st_name == 0 || s.st_name > (1u << 20)) return;
     const char *nm = strtab + s.st_name;
-    if (strstr(nm, "Camera") == nullptr || strstr(nm, "connect") == nullptr) return;
+    // 20261218t: 顺带列出模块里所有 Camera / Attribution 相关重定位（不只看 connect），
+    // 便于确认 libandroid_runtime 是否还导入了 getCameraInfo / AttributionSourceState 等。
+    bool isCamConn = strstr(nm, "Camera") != nullptr && strstr(nm, "connect") != nullptr;
+    if (!isCamConn) {
+        if (ctx->logged < 40 &&
+            (strstr(nm, "Camera") != nullptr || strstr(nm, "Attribution") != nullptr)) {
+            ctx->logged++;
+            uintptr_t sl = bias + (uintptr_t) r->r_offset;
+            uintptr_t cv = 0;
+            memcpy(&cv, (const void *) sl, sizeof(cv));
+            char ob[420];
+            snprintf(ob, sizeof(ob),
+                     "[CAM1] got other type=%u slot=0x%lx cur=0x%lx sym=%.130s",
+                     type, (unsigned long) sl, (unsigned long) cv, nm);
+            cam_note_any(ob);
+        }
+        return;
+    }
     bool isWant = strcmp(nm, want) == 0;
     if (isWant && ctx->patched) return;
     ctx->cam_relocs++;
@@ -1074,6 +1210,8 @@ static int cam_got_hook_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
     long pltrel = 0;
     const ElfW(Rela) *rela = nullptr;
     size_t relasz = 0;
+    const void *andrela = nullptr;
+    size_t andrelasz = 0;
     for (ElfW(Dyn) *e = dyn; e->d_tag != DT_NULL; e++) {
         if (e->d_tag == DT_SYMTAB) symtab = (const ElfW(Sym) *) (bias + e->d_un.d_ptr);
         else if (e->d_tag == DT_STRTAB) strtab = (const char *) (bias + e->d_un.d_ptr);
@@ -1082,16 +1220,21 @@ static int cam_got_hook_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
         else if (e->d_tag == DT_PLTREL) pltrel = (long) e->d_un.d_val;
         else if (e->d_tag == DT_RELA) rela = (const ElfW(Rela) *) (bias + e->d_un.d_ptr);
         else if (e->d_tag == DT_RELASZ) relasz = (size_t) e->d_un.d_val;
+        else if (e->d_tag == 0x60000011) andrela = (const void *) (bias + e->d_un.d_ptr);
+        else if (e->d_tag == 0x60000012) andrelasz = (size_t) e->d_un.d_val;
     }
     if (symtab == nullptr || strtab == nullptr) {
         cam_note_any("[CAM1] got symtab/strtab missing");
         return 1;
     }
-    char pb[220];
+    char pb[300];
     snprintf(pb, sizeof(pb),
-             "[CAM1] got relocs jmprel=%d pltrelsz=%lu pltrel=%ld rela=%d relasz=%lu",
+             "[CAM1] got relocs jmprel=%d pltrelsz=%lu pltrel=%ld rela=%d relasz=%lu "
+             "androidRela=%d androidRelaSz=%lu asSym=0x%lx",
              jmprel != nullptr ? 1 : 0, (unsigned long) pltrelsz, pltrel,
-             rela != nullptr ? 1 : 0, (unsigned long) relasz);
+             rela != nullptr ? 1 : 0, (unsigned long) relasz,
+             andrela != nullptr ? 1 : 0, (unsigned long) andrelasz,
+             (unsigned long) g_cam_as_read_addr);
     cam_note_any(pb);
     const char *want =
         "_ZN7android6Camera7connectEiiRKNS_7content3res23CameraCompatibilityInfoEbRKNS1_22AttributionSourceStateEi";
@@ -1106,6 +1249,32 @@ static int cam_got_hook_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
         for (size_t i = 0; i < cnt; i++) {
             cam_got_one_rela(&rela[i], symtab, strtab, bias, ctx, want);
         }
+    }
+    // 20261218t: 按值扫描把所有等于 Camera::connect / readFromParcel 地址的槽都换成 gate，
+    // 覆盖 packed reloc（GLOB_DAT）或其它非 JUMP_SLOT 槽。
+    if (ctx->expect != 0) {
+        CamScanCtx sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.expect = ctx->expect;
+        sc.gate = (uintptr_t) cam_connect_gate;
+        cam_scan_patch_segments(info, &sc, "connect");
+        ctx->patched += sc.patched;
+        char sb[260];
+        snprintf(sb, sizeof(sb), "[CAM1] got scan tag=connect hits=%d patched=%d", sc.hits,
+                 sc.patched);
+        cam_note_any(sb);
+    }
+    if (g_cam_as_read_addr != 0) {
+        g_as_read_orig = g_cam_as_read_addr;
+        CamScanCtx sc2;
+        memset(&sc2, 0, sizeof(sc2));
+        sc2.expect = g_cam_as_read_addr;
+        sc2.gate = (uintptr_t) cam_as_gate;
+        cam_scan_patch_segments(info, &sc2, "asread");
+        char sb2[260];
+        snprintf(sb2, sizeof(sb2), "[CAM1] got scan tag=asread hits=%d patched=%d", sc2.hits,
+                 sc2.patched);
+        cam_note_any(sb2);
     }
     return 1;
 }
@@ -1129,7 +1298,156 @@ static void cam_install_connect_got_probe() {
              ctx.found_module, ctx.cam_relocs, ctx.patched, ctx.logged);
     cam_note_any(b);
 }
+
+struct CamAsFindCtx {
+    int found;
+    int logged;
+    uintptr_t addr;
+    char name[160];
+    char mod[80];
+};
+
+static int cam_find_as_read_cb(struct dl_phdr_info *info, size_t sz, void *arg) {
+    (void) sz;
+    CamAsFindCtx *c = (CamAsFindCtx *) arg;
+    const char *mname = info->dlpi_name;
+    if (mname == nullptr || mname[0] == 0) return 0;
+    if (strstr(mname, "libbinder") == nullptr && strstr(mname, "libandroid_runtime") == nullptr)
+        return 0;
+    uintptr_t bias = (uintptr_t) info->dlpi_addr;
+    ElfW(Dyn) *dyn = nullptr;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dyn = (ElfW(Dyn) *) (bias + info->dlpi_phdr[i].p_vaddr);
+            break;
+        }
+    }
+    if (dyn == nullptr) return 0;
+    const ElfW(Sym) *symtab = nullptr;
+    const char *strtab = nullptr;
+    const uint32_t *sysv = nullptr;
+    const uint32_t *gnu = nullptr;
+    for (ElfW(Dyn) *e = dyn; e->d_tag != DT_NULL; e++) {
+        if (e->d_tag == DT_SYMTAB) symtab = (const ElfW(Sym) *) (bias + e->d_un.d_ptr);
+        else if (e->d_tag == DT_STRTAB) strtab = (const char *) (bias + e->d_un.d_ptr);
+        else if (e->d_tag == DT_HASH) sysv = (const uint32_t *) (bias + e->d_un.d_ptr);
+        else if (e->d_tag == DT_GNU_HASH) gnu = (const uint32_t *) (bias + e->d_un.d_ptr);
+    }
+    if (symtab == nullptr || strtab == nullptr) return 0;
+    size_t cnt = 0;
+    if (sysv != nullptr) {
+        cnt = sysv[1];
+    } else if (gnu != nullptr) {
+        uint32_t nbuckets = gnu[0];
+        uint32_t symoffset = gnu[1];
+        uint32_t bloom_sz = gnu[2];
+        const uint32_t *buckets = gnu + 4 + bloom_sz * (sizeof(ElfW(Addr)) / 4);
+        const uint32_t *chains = buckets + nbuckets;
+        uint32_t maxidx = 0;
+        for (uint32_t i = 0; i < nbuckets; i++) {
+            if (buckets[i] > maxidx) maxidx = buckets[i];
+        }
+        if (maxidx < symoffset) {
+            cnt = symoffset;
+        } else {
+            uint32_t idx = maxidx;
+            while (!(chains[idx - symoffset] & 1u) && idx < 200000) idx++;
+            cnt = (size_t) idx + 1;
+        }
+    }
+    if (cnt == 0 || cnt > 200000) return 0;
+    for (size_t i = 0; i < cnt; i++) {
+        const ElfW(Sym) &s = symtab[i];
+        if (s.st_value == 0 || s.st_name == 0 || s.st_name > (1u << 20)) continue;
+        const char *name = strtab + s.st_name;
+        if (strnlen(name, 260) >= 240) continue;
+        if (strstr(name, "AttributionSourceState") == nullptr) continue;
+        if (strstr(name, "readFromParcel") == nullptr) continue;
+        c->found++;
+        uintptr_t a = bias + s.st_value;
+        if (c->logged < 4) {
+            c->logged++;
+            char b[420];
+            snprintf(b, sizeof(b), "[CAM1] as sym %s addr=0x%lx mod=%.70s",
+                     name, (unsigned long) a, mname);
+            cam_note_any(b);
+        }
+        if (c->addr == 0) {
+            c->addr = a;
+            snprintf(c->name, sizeof(c->name), "%.150s", name);
+            snprintf(c->mod, sizeof(c->mod), "%.70s", mname);
+        }
+    }
+    return 0;
+}
+
+static void cam_probe_attribution_once(JNIEnv *env, jobject parcel) {
+    CamAsFindCtx c;
+    memset(&c, 0, sizeof(c));
+    dl_iterate_phdr(cam_find_as_read_cb, &c);
+    g_cam_as_read_addr = c.addr;
+    if (c.addr == 0) {
+        cam_note_any("[CAM1] as readFromParcel NOTFOUND");
+        return;
+    }
+    if (parcel == nullptr) {
+        cam_note_any("[CAM1] as parcel=null");
+        return;
+    }
+    jclass pc = env->GetObjectClass(parcel);
+    if (pc == nullptr) {
+        env->ExceptionClear();
+        cam_note_any("[CAM1] as no parcel class");
+        return;
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    jfieldID fid = env->GetFieldID(pc, "mNativePtr", "J");
+    jmethodID mSetPos = env->GetMethodID(pc, "setDataPosition", "(I)V");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (fid == nullptr) {
+        cam_note_any("[CAM1] as mNativePtr field missing");
+        env->DeleteLocalRef(pc);
+        return;
+    }
+    jlong nptr = env->GetLongField(parcel, fid);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (nptr == 0) {
+        cam_note_any("[CAM1] as mNativePtr=0");
+        env->DeleteLocalRef(pc);
+        return;
+    }
+    uint64_t buf[64];
+    memset(buf, 0, sizeof(buf));
+    int r = -9999;
+    {
+        typedef int (*CamAsReadFn)(void *, const void *);
+        CamAsReadFn fn = (CamAsReadFn) c.addr;
+        r = fn((void *) buf, (const void *) (uintptr_t) nptr);
+    }
+    if (mSetPos != nullptr) {
+        env->CallVoidMethod(parcel, mSetPos, 0);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    char wb[260];
+    int wp = 0;
+    wb[0] = 0;
+    for (int i = 0; i < 12 && wp < (int) sizeof(wb) - 20; i++) {
+        wp += snprintf(wb + wp, sizeof(wb) - (size_t) wp, " %lx", (unsigned long) buf[i]);
+    }
+    char rb[520];
+    snprintf(rb, sizeof(rb),
+             "[CAM1] as readFromParcel ret=%d sym=%.80s mod=%.50s nptr=0x%lx words=%s",
+             r, c.name, c.mod, (unsigned long) nptr, wb);
+    cam_note_any(rb);
+    env->DeleteLocalRef(pc);
+}
+
 #else
+static void cam_probe_attribution_once(JNIEnv *env, jobject parcel) {
+    (void) env;
+    (void) parcel;
+    cam_note_any("[CAM1] as skip: non-aarch64");
+}
 static void cam_install_connect_got_probe() {
     cam_note_any("[CAM1] got skip: non-aarch64");
 }
