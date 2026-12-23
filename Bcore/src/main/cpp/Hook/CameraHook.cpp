@@ -241,6 +241,7 @@ static void cam_scan_camera_symbols();
 static void cam_install_connect_got_probe();
 static void cam_probe_attribution_once(JNIEnv *env, jobject parcel);
 static void cam_probe_native_setup_calls(uintptr_t fn);
+static void cam_hret1_java_fix(JNIEnv *env, jobject thiz);
 
 // 20261218v: 首次 setup17 把 orig native_setup 前 5632 字节按 44 words/行打到 trace，
 // 离线还原成 ELF .text 反汇编，直接看 readFromParcel 之后的控制流与 return -1 位置。
@@ -294,6 +295,7 @@ HOOK_JNI(jint, camera_native_setup17, JNIEnv *env, jobject thiz, jobject camera_
     if (!g_cam_call_probe_done) {
         g_cam_call_probe_done = true;
         cam_probe_native_setup_calls((uintptr_t) orig_camera_native_setup17);
+        cam_hret1_java_fix(env, thiz);
     }
     g_in_setup17++;
     jint ret = orig_camera_native_setup17(env, thiz, camera_this, cameraId, compatInfo,
@@ -1372,6 +1374,137 @@ static void cam_probe_callsite(uintptr_t fn, uintptr_t off, const char *tag) {
     }
 }
 
+// 20261218y: h_ret1（fn+0x11f124）反汇编为：
+//   cls=GetObjectClass(thiz); fid=GetFieldID(cls, <rodata str1>, <rodata str2>);
+//   return GetBooleanField(thiz, fid) != 0;
+// 说明它读的是 Camera Java 对象上的某个 boolean 字段。这里解出 str1/str2 的运行时地址
+// 并把字符串打出来；同时把 helper 入口改成 `mov w0,#1; ret` 强制放行，观察放行后
+// 是否走到 Camera::connect（以及后续是否还有别的早退）。
+static bool cam_dec_add_imm(uint32_t ins, uint32_t *rd, uint32_t *rn, uint32_t *imm) {
+    if ((ins & 0xff800000u) != 0x91000000u) return false;
+    uint32_t imm12 = (ins >> 10) & 0xfffu;
+    uint32_t sh = (ins >> 22) & 1u;
+    *imm = sh ? (imm12 << 12) : imm12;
+    *rn = (ins >> 5) & 31u;
+    *rd = ins & 31u;
+    return true;
+}
+
+static uintptr_t cam_read_cstr(uintptr_t a, char *out, int cap) {
+    int p = 0;
+    if (out == nullptr || cap <= 0) return 0;
+    out[0] = 0;
+    if (!cam_rt_addr_ok(a, 1)) return 0;
+    for (int i = 0; i < cap - 1 && i < 96; i++) {
+        unsigned char c = 0;
+        memcpy(&c, (const void *) (a + (uintptr_t) i), 1);
+        if (c == 0) break;
+        if (c < 0x20 || c > 0x7e) c = '.';
+        out[p++] = (char) c;
+    }
+    out[p] = 0;
+    return (uintptr_t) p;
+}
+
+static bool cam_hret1_decode_field(uintptr_t fn, char *name, int nameCap, char *sig, int sigCap) {
+    uintptr_t h = fn + 0x11f124;
+    if (name == nullptr || sig == nullptr) return false;
+    name[0] = 0;
+    sig[0] = 0;
+    if (!cam_rt_addr_ok(h, 0x48)) return false;
+    uint32_t i2 = 0, i2a = 0, i3 = 0, i3a = 0;
+    memcpy(&i2, (const void *) (h + 0x30), 4);
+    memcpy(&i2a, (const void *) (h + 0x34), 4);
+    memcpy(&i3, (const void *) (h + 0x38), 4);
+    memcpy(&i3a, (const void *) (h + 0x3c), 4);
+    uint64_t p2 = cam_dec_adrp(i2, h + 0x30);
+    uint64_t p3 = cam_dec_adrp(i3, h + 0x38);
+    uint32_t rd = 0, rn = 0, imm = 0;
+    uintptr_t naddr = 0, saddr = 0;
+    if (p2 != 0 && cam_dec_add_imm(i2a, &rd, &rn, &imm)) naddr = (uintptr_t) p2 + (uintptr_t) imm;
+    if (p3 != 0 && cam_dec_add_imm(i3a, &rd, &rn, &imm)) saddr = (uintptr_t) p3 + (uintptr_t) imm;
+    cam_read_cstr(naddr, name, nameCap);
+    cam_read_cstr(saddr, sig, sigCap);
+    char b[360];
+    snprintf(b, sizeof(b),
+             "[CAM1] h_ret1 field ins=%08x %08x %08x %08x nameAddr=0x%lx name=\"%s\" sigAddr=0x%lx sig=\"%s\"",
+             i2, i2a, i3, i3a, (unsigned long) naddr, name, (unsigned long) saddr, sig);
+    cam_note_any(b);
+    return name[0] != 0;
+}
+
+static void cam_force_hret1(uintptr_t fn) {
+    uintptr_t h = fn + 0x11f124;
+    if (!cam_rt_addr_ok(h, 8)) {
+        cam_note_any("[CAM1] h_ret1 force skip: bad addr");
+        return;
+    }
+    uint32_t old0 = 0, old1 = 0;
+    memcpy(&old0, (const void *) h, 4);
+    memcpy(&old1, (const void *) (h + 4), 4);
+    long pgsz = sysconf(_SC_PAGESIZE);
+    if (pgsz <= 0) pgsz = 4096;
+    uintptr_t pg = h & ~((uintptr_t) pgsz - 1);
+    size_t plen = (size_t) pgsz;
+    if ((h & ((uintptr_t) pgsz - 1)) + 8 > (uintptr_t) pgsz) plen = (size_t) pgsz * 2;
+    if (mprotect((void *) pg, plen, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        char eb[200];
+        snprintf(eb, sizeof(eb), "[CAM1] h_ret1 force mprotect FAIL errno=%d addr=0x%lx",
+                 errno, (unsigned long) h);
+        cam_note_any(eb);
+        return;
+    }
+    // mov w0, #1 ; ret
+    uint32_t n0 = 0x52800020u, n1 = 0xd65f03c0u;
+    memcpy((void *) h, &n0, 4);
+    memcpy((void *) (h + 4), &n1, 4);
+    __builtin___clear_cache((char *) h, (char *) (h + 8));
+    __sync_synchronize();
+    mprotect((void *) pg, plen, PROT_READ | PROT_EXEC);
+    char b[240];
+    snprintf(b, sizeof(b), "[CAM1] h_ret1 FORCE ret=1 addr=0x%lx old=%08x %08x new=%08x %08x",
+             (unsigned long) h, old0, old1, n0, n1);
+    cam_note_any(b);
+}
+
+// 通过 JNI 正常把 h_ret1 检查的 boolean 字段置 true（优先），字段拿不到再退回代码补丁。
+static void cam_hret1_java_fix(JNIEnv *env, jobject thiz) {
+    if (env == nullptr || thiz == nullptr) return;
+    uintptr_t fn = (uintptr_t) orig_camera_native_setup17;
+    char name[112], sig[64];
+    if (!cam_hret1_decode_field(fn, name, sizeof(name), sig, sizeof(sig))) {
+        cam_note_any("[CAM1] h_ret1 field empty -> code patch fallback");
+        cam_force_hret1(fn);
+        return;
+    }
+    jclass cls = env->GetObjectClass(thiz);
+    if (cls == nullptr) {
+        env->ExceptionClear();
+        cam_note_any("[CAM1] h_ret1 GetObjectClass FAIL -> code patch fallback");
+        cam_force_hret1(fn);
+        return;
+    }
+    jfieldID fid = env->GetFieldID(cls, name, sig);
+    if (env->ExceptionCheck()) {
+        jthrowable ex = env->ExceptionOccurred();
+        env->ExceptionClear();
+        cam_note(env, "[CAM1] h_ret1 GetFieldID EX name=%s sig=%s", name, sig);
+        if (ex != nullptr) env->DeleteLocalRef(ex);
+    }
+    if (fid == nullptr) {
+        env->DeleteLocalRef(cls);
+        cam_note_any("[CAM1] h_ret1 field NOTFOUND -> code patch fallback");
+        cam_force_hret1(fn);
+        return;
+    }
+    jboolean before = env->GetBooleanField(thiz, fid);
+    env->SetBooleanField(thiz, fid, JNI_TRUE);
+    jboolean after = env->GetBooleanField(thiz, fid);
+    cam_note(env, "[CAM1] h_ret1 field SET name=%s sig=%s before=%d after=%d",
+             name, sig, (int) before, (int) after);
+    env->DeleteLocalRef(cls);
+}
+
 static void cam_probe_native_setup_calls(uintptr_t fn) {
     cam_dump_words_at(fn, 0x11f124, "h_ret1", 256);
     cam_dump_words_at(fn, 0x165c, "h_attr", 12);
@@ -1994,6 +2127,11 @@ static void cam_install_connect_got_probe() {
 static void cam_probe_native_setup_calls(uintptr_t fn) {
     (void) fn;
     cam_note_any("[CAM1] callsite skip: non-aarch64");
+}
+static void cam_hret1_java_fix(JNIEnv *env, jobject thiz) {
+    (void) env;
+    (void) thiz;
+    cam_note_any("[CAM1] hret1-fix skip: non-aarch64");
 }
 #endif
 

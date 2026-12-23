@@ -1450,3 +1450,48 @@ thunk 的真实目标符号和指令字。
 - 若判断它调用某个 Java 方法/字段，再对照 BlackBox 环境下 `android.hardware.Camera` 该成员是否存在/类型是否对；
 - getNumberOfCameras/getCameraInfo 仍只在 in17=0 出现、compatToNative 只在 in17=1 出现，说明 helper 之后
   connect 依然 0 命中，下一步要么 helper 放行后看 connect 是否命中，要么直接把 helper 当根因处理。
+
+## 第三十四层（2026-12-23 11:16 trace 24962，build 20261218x 复测）
+
+- 新构建生效（`[VER] ... 20261218x`，pid 24962 uid 10436），**无闪退/无 SIGNAL/HANG**。
+  setup17 9 次全部 `ret=-1`（compatObj=1 的 8 次 + compatObj=0 那次 `-22`）；camselftest 同前。
+- **`wd h_ret1`（fn+0x11f124，256 words / 8 行）离线反汇编，helper 全貌确认**：
+  ```
+  paciasp; stp x29,x30,[sp,#-0x20]!; stp x20,x19,[sp,#0x10]; mov x29,sp
+  ldr x8,[x0]            ; env->functions
+  mov x19,x0; mov x20,x1 ; x19=env, x20=thiz
+  ldr x8,[x8,#0xf8]; blr x8      ; GetObjectClass(thiz)  (0xf8/8=31)
+  cbz x0, 0x7c                   ; 类 null -> 打错误日志 + 返回 false
+  ldr x8,[x19]; mov x1,x0
+  adrp/adrp+add x2, x3           ; 两个 rodata 字符串（运行时 0x708a75460b / 0x708a73f3f1）
+  ldr x8,[x8,#0x2f0]; blr x8     ; GetFieldID(cls, name, sig)  (0x2f0/8=94)
+  ldr x8,[x19]; mov x2,x0; mov x0,x19; mov x1,x20
+  ldr x8,[x8,#0x300]; blr x8     ; GetBooleanField(thiz, fid)  (0x300/8=96)
+  tst w0,#0xff; cset w0,ne; ret
+  ```
+  即 helper = `return thiz.<某个 boolean 字段>;`（纯字段读取，`thiz` = Java `android.hardware.Camera` 对象），
+  返回 false → `0x10c tbz w0,#0, 0x2e4` 直接 `mov w19,#-1` → return -1（无异常）。
+  字段名/签名在 libandroid_runtime .rodata（运行时 `0x708a75460b` / `0x708a73f3f1`，模块偏移
+  `0xB360B` / `0x9E3F1`），本轮 trace 里没有内容。
+- 其它探针均正常：`as readFromParcel ret=0`、`tr compatToNative leave ret=0x0`；
+  `c10c -> direct 0x708a947138`（helper）、`c13c -> PLT 0x708a9d5380 = OURS-connect`（未执行）；
+  `got scan tag=connect/bconnect/asread hits=0`、`cxx connect` 0 命中；`got other` 全 71 条打完。
+
+本轮改动（build `20261218y`，诊断 + 尝试放行）：
+1. `CameraHook.cpp`：
+   - 新增 `cam_dec_add_imm`（ADD 立即数解码）；
+   - `cam_hret1_decode_field`：从 helper+0x30..0x3c 四条指令解码出 GetFieldID 的两个字符串地址，
+     读回字符串并打印 `[CAM1] h_ret1 field ... name="..." sig="..."`；
+   - `cam_hret1_java_fix(env, thiz)`：拿到字段名后走正常 JNI `GetObjectClass/GetFieldID/
+     GetBooleanField/SetBooleanField(thiz, fid, true)`，打印 `h_ret1 field SET name=.. sig=..
+     before=.. after=..`；若字段名解码失败 / GetFieldID 拿不到，则回退 `cam_force_hret1`
+     （`mprotect RWX` 把 helper 入口写成 `mov w0,#1; ret`，打印 `h_ret1 FORCE` / mprotect FAIL）；
+   - setup17 wrapper 首次调用时在 `cam_probe_native_setup_calls` 之后调用 `cam_hret1_java_fix`；
+     `#else` 分支补 `cam_hret1_java_fix` 空桩（避免 armeabi-v7a 链接失败）。
+2. `SelfGuardHook.cpp` / `CrashFileReporter.java`：版本 → `20261218y (...; hret1-dump; hret1-fix)`。
+
+下次复测看：
+- `[CAM1] h_ret1 field ... name="xxx" sig="..."`：到底是哪个 boolean 字段；
+- `[CAM1] h_ret1 field SET ... before=0 after=1`（或 `FORCE ret=1`）；
+- 放行后 `setup17 id=1 -> ret=` 是否变成 0；`cxx connect enter#/leave#` 是否终于命中，
+  以及 `tr getCameraInfo`/`Camera::connect` 后续是否还有别的早退。
