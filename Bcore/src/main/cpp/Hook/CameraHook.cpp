@@ -942,6 +942,8 @@ extern "C" uintptr_t g_cam_connect_orig = 0;
 extern "C" void cam_connect_gate();
 extern "C" uintptr_t g_cam_bconnect_orig = 0;
 extern "C" void cam_bconnect_gate();
+// 20261218w 编译修复: cam_known_name 在 cam_as_gate 定义之前就引用了它，补前置声明。
+extern "C" void cam_as_gate();
 
 static int g_cam_connect_entries = 0;
 static int g_cam_connect_leaves = 0;
