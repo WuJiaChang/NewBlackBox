@@ -196,6 +196,7 @@ public class ActivityManagerCommonProxy {
     public static class FinishActivity extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
+            IActivityClientProxy.noteFinishCaller();
             BlackBoxCore.getBActivityManager().onFinishActivity((IBinder) args[0]);
             return method.invoke(who, args);
         }

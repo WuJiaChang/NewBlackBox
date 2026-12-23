@@ -7,6 +7,7 @@
 #include "IO.h"
 #include <jni.h>
 #include <JniHook/JniHook.h>
+#include "Hook/CameraHook.h"
 #include <Hook/VMClassLoaderHook.h>
 #include <Hook/UnixFileSystemHook.h>
 #include <Hook/FileSystemHook.h>
@@ -86,6 +87,7 @@ void nativeHook(JNIEnv *env) {
 
     BinderHook::init(env);
     DexFileHook::init(env);
+    CameraHook::init(env);
 }
 
 void hideXposed(JNIEnv *env, jclass clazz) {

@@ -385,6 +385,16 @@ public class BActivityThread extends IBActivityThread.Stub {
             top.niunaijun.blackbox.core.CrashFileReporter.install(BlackBoxCore.get().getContext());
         } catch (Throwable ignored) {
         }
+        // 20261217l: trace 打开后立即确认 guest 进程 ActivityClient 代理状态。
+        // HookManager.init() 跑在 App.attachBaseContext，早于 install()；此前所有
+        // [HOOK] note() 都因 writer 未打开被丢弃，这里补一次可观测的探针。
+        try {
+            top.niunaijun.blackbox.fake.service.IActivityClientProxy.probe("bind-before");
+            top.niunaijun.blackbox.fake.service.IActivityClientProxy.ensureInstalled("bind");
+            top.niunaijun.blackbox.fake.service.IActivityClientProxy.probe("bind-after");
+        } catch (Throwable t) {
+            top.niunaijun.blackbox.core.CrashFileReporter.note("[HOOK] probe bind EX " + t);
+        }
         // 客体包名在此才可靠（CrashFileReporter.install 拿到的是宿主 context）
         try {
             // NetTraceTunnel 已停用：App 检测代理直接拒启（"不允许开着任何代理打开"）

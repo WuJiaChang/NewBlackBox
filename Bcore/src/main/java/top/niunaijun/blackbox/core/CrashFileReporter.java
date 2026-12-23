@@ -43,7 +43,40 @@ public final class CrashFileReporter {
     private static boolean sInstalled;
     private static boolean sCrashLogged;
 
+    /**
+     * 20261217l: writer 打开之前的日志缓冲。
+     * guest 进程里 HookManager.init() 跑在宿主 App.attachBaseContext（早于
+     * BActivityThread.handleBindApplication 的 install()），此前所有 [HOOK] note()
+     * 都因为 sWriter==null 被静默丢弃 → trace 里看不到 guest 侧到底装没装代理。
+     * 现在先缓存，install() 打开文件后一次性回放。
+     */
+    private static final java.util.List<String> sPreLines = new java.util.ArrayList<>();
+    private static final int PRE_LINE_CAP = 500;
+
     private CrashFileReporter() {
+    }
+
+    /**
+     * 20261218n: SelfGuard 的 native_log.txt 统一放应用内部私有目录。
+     * 之前用 context.getExternalFilesDir(null)（/storage/emulated/0/Android/data/...），
+     * 多轮 trace 里 [NLOG] 镜像与 replay 一直是 0 行 —— 要么 native open 失败，
+     * 要么 Java 侧看不到同一文件。内部目录 /data/user/0/... 必然同 uid 可读写。
+     */
+    private static java.io.File nativeLogFile(Context context) {
+        try {
+            if (context != null) {
+                java.io.File base = context.getFilesDir();
+                if (base != null) {
+                    java.io.File dir = new java.io.File(base, "logs");
+                    //noinspection ResultOfMethodCallIgnored
+                    dir.mkdirs();
+                    return new java.io.File(dir, "native_log.txt");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return new java.io.File(new java.io.File(Environment.getExternalStorageDirectory(),
+                "Android/data/top.niunaijun.blackbox/files/logs"), "native_log.txt");
     }
 
     /** 尽早调用（handleBindApplication 入口）。可重复调用，仅首次生效。 */
@@ -59,23 +92,90 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] CrashFileReporter installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261217i (app-list-cold-start-fallback; no-runtime-query-permission)");
+        write(ts() + " [VER] perm-loc-fix=20261218z (sigsys-chain; exitgrp-trap; camgot-scan; as-got; nat-dump; callsite; hret1-fix; hret1-each)");
+        flushPre();
         // SelfGuard：拦截加固壳自杀（爱加密 drisk 等 kill(self) 行为）+ 检测线程识别
+        java.io.File natLog = nativeLogFile(context);
         try {
-            java.io.File base = context != null ? context.getExternalFilesDir(null) : null;
-            java.io.File logFile = null;
-            if (base != null) {
-                java.io.File dir = new java.io.File(base, "logs");
-                //noinspection ResultOfMethodCallIgnored
-                dir.mkdirs();
-                logFile = new java.io.File(dir, "native_log.txt");
-            }
-            top.niunaijun.blackbox.core.NativeCore.installSelfGuard(
-                    logFile != null ? logFile.getAbsolutePath() : null);
+            top.niunaijun.blackbox.core.NativeCore.installSelfGuard(natLog.getAbsolutePath());
         } catch (Throwable t) {
             Slog.w(TAG, "installSelfGuard failed: " + t);
         }
+        write(ts() + " [NLOG] native_log=" + natLog.getAbsolutePath()
+                + " parentExists=" + natLog.getParentFile().exists()
+                + " canWrite=" + natLog.getParentFile().canWrite()
+                + " exists=" + natLog.exists() + " len=" + natLog.length()
+                + " (internal dir, mirrored below as [NLOG])");
+        try {
+            replayNativeCrash(natLog);
+        } catch (Throwable t) {
+            write(ts() + " [NLOG] replay err " + t);
+        }
+        try {
+            startNativeLogMirror(natLog);
+        } catch (Throwable t) {
+            write(ts() + " [NLOG] mirror start err " + t);
+        }
+        try {
+            startMainHangWatchdog();
+        } catch (Throwable ignored) {
+        }
         startLogcatFeeder();
+    }
+
+    /**
+     * 20261218b: 上一次运行若死于 native 信号崩溃，SelfGuard 的 [SIGNAL] 只写在
+     * native_log.txt（信号处理器内不能走 JNI，写不进 trace）。本次打开 trace 后把
+     * 上次留下的 [SIGNAL]/[SELF-KILL]/[SIGNAL-SYSCALL] 行回放进来，崩溃原因不用再手工
+     * 导 native_log.txt。
+     */
+    private static void replayNativeCrash(java.io.File f) {
+        try {
+            if (f == null || !f.exists() || f.length() == 0) {
+                return;
+            }
+            byte[] buf;
+            long from = 0;
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
+            try {
+                long len = raf.length();
+                from = Math.max(0, len - 32768);
+                raf.seek(from);
+                int n = (int) (len - from);
+                buf = new byte[n];
+                raf.readFully(buf);
+            } finally {
+                raf.close();
+            }
+            String chunk = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+            String[] lines = chunk.split("\n");
+            int fromIdx = 0;
+            if (from > 0) {
+                // 截断处可能只有半行，跳过第一行
+                int nl = chunk.indexOf('\n');
+                fromIdx = nl >= 0 ? 1 : lines.length;
+            }
+            java.util.List<String> keep = new java.util.ArrayList<>();
+            for (int i = fromIdx; i < lines.length; i++) {
+                String l = lines[i];
+                if (l.contains("[SIGNAL]") || l.contains("[SELF-KILL]")
+                        || l.contains("[SIGNAL-SYSCALL]") || l.contains("[SELF-KILL-SYSCALL]")
+                        || l.contains("[SYSCALL]") || l.contains("[EXITGRP")
+                        || l.contains("[SIGACT-SEC]") || l.contains("[SIGSYS]")) {
+                    keep.add(l);
+                }
+            }
+            if (!keep.isEmpty()) {
+                write(ts() + " [NLOG] prev-run native crash lines from " + f.getAbsolutePath()
+                        + " count=" + keep.size());
+                int start = Math.max(0, keep.size() - 60);
+                for (int i = start; i < keep.size(); i++) {
+                    write(ts() + " [NLOG] " + keep.get(i));
+                }
+            }
+        } catch (Throwable t) {
+            Slog.w(TAG, "replayNativeCrash failed: " + t);
+        }
     }
 
     /** :black 守护进程专用：只开 trace 文件（投递引擎/服务端日志的盲区补丁）。
@@ -91,7 +191,22 @@ public final class CrashFileReporter {
         }
         write(ts() + " [BOOT] server-trace installed, target=" + sTargetDesc
                 + " pid=" + Process.myPid() + " uid=" + Process.myUid());
-        write(ts() + " [VER] perm-loc-fix=20261217i (app-list-cold-start-fallback; no-runtime-query-permission)");
+        write(ts() + " [VER] perm-loc-fix=20261218z (sigsys-chain; exitgrp-trap; camgot-scan; as-got; nat-dump; callsite; hret1-fix; hret1-each)");
+        flushPre();
+    }
+
+    /** 把 install() 之前缓存的日志回放到已打开的 trace。 */
+    private static void flushPre() {
+        synchronized (sLock) {
+            if (sWriter == null || sPreLines.isEmpty()) {
+                return;
+            }
+            for (String l : sPreLines) {
+                sWriter.println(l);
+            }
+            sPreLines.clear();
+            sWriter.flush();
+        }
     }
 
     /** 把客体 App 自己的日志（HTTP/网络/异常报错）喂进 trace，诊断 API 失败用。限流防爆文件。 */
@@ -266,6 +381,164 @@ public final class CrashFileReporter {
 
     // ------------------------------------------------------------------
 
+    private static volatile boolean sNatMirrorStarted;
+
+    /**
+     * 20261218f: 实时把 native_log.txt 镜像进 trace。sg_log_raw（信号处理器内，不能走 JNI）
+     * 只写 native_log.txt，而原来只有下次启动 install() 时才回放——本次崩溃当场进程就死，
+     * [SIGNAL] 永远进不了 trace。现在 150ms 轮询追写，崩溃后到进程真正被杀（debuggerd
+     * 回退展开通常有数秒）足够把 [SIGNAL]/[SIGNAL-MOD]/[SIGACT-BLOCK] 带进 trace。
+     */
+    private static void startNativeLogMirror(final java.io.File f) {
+        if (f == null || sNatMirrorStarted) {
+            return;
+        }
+        sNatMirrorStarted = true;
+        final long[] pos = {f.exists() ? f.length() : 0};
+        write(ts() + " [NLOG] mirror start path=" + f.getAbsolutePath()
+                + " exists=" + f.exists() + " len=" + pos[0]);
+        Thread t = new Thread(() -> {
+            int total = 0;
+            int it = 0;
+            int errs = 0;
+            while (total < 400) {
+                try {
+                    Thread.sleep(150);
+                } catch (InterruptedException ignored) {
+                }
+                it++;
+                try {
+                    if (!f.exists()) {
+                        if (it == 1 || it == 7 || it == 30) {
+                            write(ts() + " [NLOG] mirror it=" + it + " missing path="
+                                    + f.getAbsolutePath());
+                        }
+                        continue;
+                    }
+                    long len = f.length();
+                    if (it == 1 || it == 7 || it == 30) {
+                        write(ts() + " [NLOG] mirror it=" + it + " len=" + len
+                                + " pos=" + pos[0]);
+                    }
+                    if (len < pos[0]) {
+                        pos[0] = 0;
+                    }
+                    if (len <= pos[0]) {
+                        continue;
+                    }
+                    long from = pos[0];
+                    if (len - from > 16384) {
+                        from = len - 16384;
+                    }
+                    java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
+                    try {
+                        byte[] tail = new byte[1];
+                        raf.seek(len - 1);
+                        raf.readFully(tail);
+                        if (tail[0] != '\n') {
+                            continue;
+                        }
+                        int n = (int) (len - from);
+                        byte[] buf = new byte[n];
+                        raf.seek(from);
+                        raf.readFully(buf);
+                        pos[0] = len;
+                        String chunk = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+                        for (String ln : chunk.split("\n")) {
+                            if (ln.contains("[SIGNAL") || ln.contains("[SELF-KILL")
+                                    || ln.contains("[SIGACT") || ln.contains("[SYSCALL")
+                                    || ln.contains("[ALIVE") || ln.contains("[EXIT")) {
+                                write(ts() + " [NLOG] " + ln);
+                                total++;
+                                if (total >= 400) {
+                                    break;
+                                }
+                            }
+                        }
+                    } finally {
+                        raf.close();
+                    }
+                } catch (Throwable e) {
+                    if (errs < 3) {
+                        errs++;
+                        write(ts() + " [NLOG] mirror err " + e);
+                    }
+                }
+            }
+        }, "bb-natlog-tail");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * 20261218m: 主线程卡死看门狗。上一轮 trace 显示 CmftLiveMainActivity.onCreate 末尾
+     * 停在 com.ijm.detect.drisk.unexp.NativeToolH#ncrs（爱加密风控 native）约 4.7s 后
+     * 进程静默消失，怀疑卡死触发系统 ANR 强杀或 SDK 自杀。这里每 500ms 采样主线程栈，
+     * 同一栈顶持续 >=3s 且不是 Looper 空闲轮询时写 [HANG]（每秒一条，上限 60）。
+     */
+    private static volatile boolean sMainWdStarted;
+
+    private static void startMainHangWatchdog() {
+        if (sMainWdStarted) {
+            return;
+        }
+        sMainWdStarted = true;
+        final long start = android.os.SystemClock.elapsedRealtime();
+        Thread t = new Thread(() -> {
+            String lastTop = "";
+            long since = 0;
+            long lastNote = 0;
+            int notes = 0;
+            while (notes < 60) {
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException ignored) {
+                }
+                try {
+                    android.os.Looper lp = android.os.Looper.getMainLooper();
+                    if (lp == null) continue;
+                    Thread main = lp.getThread();
+                    if (main == null) continue;
+                    StackTraceElement[] st = main.getStackTrace();
+                    if (st == null || st.length == 0) continue;
+                    String topCls = st[0].getClassName();
+                    String topM = st[0].getMethodName();
+                    String top = topCls + "#" + topM + ":" + st[0].getLineNumber();
+                    boolean idle = topM.equals("nativePollOnce")
+                            || (topCls.equals("android.os.Looper") && topM.equals("loop"))
+                            || (topCls.equals("android.os.MessageQueue") && topM.equals("next"));
+                    if (idle) {
+                        lastTop = "";
+                        continue;
+                    }
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (!top.equals(lastTop)) {
+                        lastTop = top;
+                        since = now;
+                        lastNote = 0;
+                        continue;
+                    }
+                    if (now - since >= 3000 && (lastNote == 0 || now - lastNote >= 1000)) {
+                        lastNote = now;
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < st.length && i < 36 && sb.length() < 2400; i++) {
+                            if (i > 0) sb.append(" <- ");
+                            sb.append(st[i].getClassName()).append('#')
+                                    .append(st[i].getMethodName()).append(':')
+                                    .append(st[i].getLineNumber());
+                        }
+                        write(ts() + " [HANG] +" + (now - start) + "ms held=" + (now - since)
+                                + "ms state=" + main.getState() + " top=" + top + " | " + sb);
+                        notes++;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "bb-main-wd");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private static void openTarget(Context context) {
         String fileName = "blackbox_trace_" + Process.myPid() + "_"
                 + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".txt";
@@ -395,6 +668,8 @@ public final class CrashFileReporter {
             if (sWriter != null) {
                 sWriter.println(line);
                 sWriter.flush();
+            } else if (sPreLines.size() < PRE_LINE_CAP) {
+                sPreLines.add(line);
             }
         }
     }
