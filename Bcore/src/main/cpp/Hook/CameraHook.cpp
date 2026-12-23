@@ -1301,17 +1301,24 @@ static const char *cam_known_name(uintptr_t v) {
 
 static void cam_dump_words_at(uintptr_t fn, uintptr_t off, const char *tag, int nw) {
     uintptr_t a = fn + off;
-    if (!cam_rt_addr_ok(a, (size_t) nw * 4)) return;
-    char buf[460];
-    int p = snprintf(buf, sizeof(buf), "[CAM1] wd %s off=0x%lx", tag, (unsigned long) off);
-    for (int k = 0; k < nw; k++) {
-        uint32_t w = 0;
-        memcpy(&w, (const void *) (a + (size_t) k * 4), 4);
-        int add = snprintf(buf + p, sizeof(buf) - (size_t) p, " %08x", w);
-        if (add <= 0 || p + add >= (int) sizeof(buf) - 1) break;
-        p += add;
+    if (nw <= 0 || !cam_rt_addr_ok(a, (size_t) nw * 4)) return;
+    // 20261218x: 支持多行输出（每行 36 words，off 为实际字节偏移），便于 dump 完整 helper。
+    const int per = 36;
+    char buf[480];
+    for (int base = 0; base < nw; base += per) {
+        int cnt = nw - base;
+        if (cnt > per) cnt = per;
+        int p = snprintf(buf, sizeof(buf), "[CAM1] wd %s off=0x%lx", tag,
+                         (unsigned long) (off + (uintptr_t) base * 4));
+        for (int k = 0; k < cnt; k++) {
+            uint32_t w = 0;
+            memcpy(&w, (const void *) (a + (size_t) (base + k) * 4), 4);
+            int add = snprintf(buf + p, sizeof(buf) - (size_t) p, " %08x", w);
+            if (add <= 0 || p + add >= (int) sizeof(buf) - 1) break;
+            p += add;
+        }
+        cam_note_any(buf);
     }
-    cam_note_any(buf);
 }
 
 static void cam_probe_callsite(uintptr_t fn, uintptr_t off, const char *tag) {
@@ -1366,7 +1373,7 @@ static void cam_probe_callsite(uintptr_t fn, uintptr_t off, const char *tag) {
 }
 
 static void cam_probe_native_setup_calls(uintptr_t fn) {
-    cam_dump_words_at(fn, 0x11f124, "h_ret1", 12);
+    cam_dump_words_at(fn, 0x11f124, "h_ret1", 256);
     cam_dump_words_at(fn, 0x165c, "h_attr", 12);
     cam_dump_words_at(fn, 0x180af4, "p_c8", 8);
     cam_dump_words_at(fn, 0x180b24, "p_13c", 8);

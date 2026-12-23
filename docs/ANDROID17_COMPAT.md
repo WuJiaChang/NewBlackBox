@@ -1401,3 +1401,52 @@ thunk 的真实目标符号和指令字。
 - `call c10c off=0x10c ... PLT val=.. NAME`：指向哪个函数；`wd h_ret1` 的机器码看它做什么判断；
 - `call c13c off=0x13c ... PLT slot/val`：connect 调用点实际用哪个槽（是不是 0x708a9d5380 / 或
   本地 direct / 另一个槽）；如果 val 是 `OURS-connect` 却仍无 `cxx connect`，说明根本没走到 0x13c。
+
+## 第三十三层（2026-12-23 10:38 trace 8589，build 20261218w 复测）
+
+- 新构建生效（`[VER] ... 20261218w`，pid 8589 uid 10435），**无闪退**（唯一 SIGNAL 是 Bugly watchdog 的
+  `SIGNAL-REARM`，0 SIGSEGV/SIGSYS/EXITGRP/HANG）。setup17 全程仍 `ret=-1`，compatObj=0 那次 `-22`。
+- **tr gate 拆分生效，三个门参数/返回值都打出来了**（`ip0` 固定为各槽地址，不再崩）：
+  - `tr compatToNative enter#1 x0=.. x1=0x6d20e40d34 x2=.. ip0=0x708a9d5370 in17=1` → `leave#1 ret=0x0 x1=0x1`；
+  - `tr getNumberOfCameras enter#1 ... in17=0` → `leave ret=0x2`；
+  - `tr getCameraInfo enter#1 ... in17=0` → `leave ret=0x0`（07.198 那次，camselftest 路径）；
+  - **in17=1 窗口里只有 compatToNative 被调，`getCameraInfo`/`getNumberOfCameras` 从未在 setup17 内出现**。
+- **callsite 探测把 native_setup 的调用点全部对上号**：
+  - `c98 -> direct 0x708a829670`（attr 解析 helper）；
+  - `cc8 -> PLT slot=0x708a9d5370 val=OURS-tr1(compat)`；
+  - `c10c -> direct 0x708a947138`（bool helper 0x11f124）；
+  - `c114 -> PLT slot=0x708a9d4980 val=0x709fd8711c`；
+  - `c13c -> PLT slot=0x708a9d5380 val=OURS-connect`（**connect 调用点确实指向我们换的槽**）；
+  - `c148/c1ec/c208/c250/c2b4/c318/...` 同前（`c250 -> OURS-tr0(GCI)`）。
+- **控制流坐实：-1 出在 0x10c 的 bool helper，根本没走到 connect**：
+  - `0x98 bl 0x165c(env, attrParcel, 1, &attr)` true → 继续；`0xc8 bl compatToNative` 返回 w0=0 →
+    `cbz w0, 0x104` 进 0x104；
+  - `0x104 mov x0,env; mov x1,thiz; bl 0x11f124` → **`tbz w0,#0, 0x2e4`**；
+  - 之后既无 `c114` 的日志（PLT 槽未换，无直接证据，但）也无 `cxx connect enter`、无 getCameraInfo(in17=1)，
+    且 1ms 后直接 `setup17 -> ret=-1`、`orig-ex=0` → helper 返回 false（bit0=0），`0x2e4 mov w19,#-1; b 0xd4`。
+- **helper 0x11f124 开头 12 words（build w `wd h_ret1`）**：
+  ```
+  paciasp; stp x29,x30,[sp,#-32]!; stp x20,x19,[sp,#16]; mov x29,sp
+  ldr x8,[x0]        ; x0 = env
+  mov x19,x0; mov x20,x1   ; x1 = thiz (Java Camera 对象)
+  ldr x8,[x8,#0xf8]  ; JNIENV fn[31] = GetObjectClass
+  blr x8             ; env->GetObjectClass(thiz)
+  cbz x0, <false>    ; 类为 null 直接 false
+  ldr x8,[x19]; mov x1,x0  ; 接着又发下一个 JNI 调用 ...
+  ```
+  12 words 不够：下一个 JNI 函数索引/参数（很可能 GetFieldID/GetMethodID/IsInstanceOf/GetSuperclass 之类）
+  与失败分支全都在这之后。
+
+本轮改动（build `20261218x`，纯诊断）：
+1. `CameraHook.cpp`：
+   - `cam_dump_words_at` 支持多行输出（每行 36 words，off 为实际字节偏移，前缀 `[CAM1] wd <tag> off=0x..`）；
+   - `h_ret1` dump 从 12 words 扩到 **256 words（1024 字节）**，覆盖 `0x11f124` 整个 helper 开头
+     （足够看出它调了哪些 JNI 函数、哪条分支返回 false；若它还有直接 `bl` 子函数，下轮再按偏移补 dump）。
+2. `SelfGuardHook.cpp` / `CrashFileReporter.java`：版本 → `20261218x (...; callsite; hret1-dump)`。
+
+下次复测看：
+- `[CAM1] wd h_ret1 off=0x11f124` ~ `off=0x11f4??` 多行：离线拼回二进制反汇编（`clang -c .inst` + `llvm-objdump -d`），
+  看它做的 GetObjectClass 之后是检查什么（字段/方法/父类/签名），false 分支条件是什么；
+- 若判断它调用某个 Java 方法/字段，再对照 BlackBox 环境下 `android.hardware.Camera` 该成员是否存在/类型是否对；
+- getNumberOfCameras/getCameraInfo 仍只在 in17=0 出现、compatToNative 只在 in17=1 出现，说明 helper 之后
+  connect 依然 0 命中，下一步要么 helper 放行后看 connect 是否命中，要么直接把 helper 当根因处理。
