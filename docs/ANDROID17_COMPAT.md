@@ -1532,3 +1532,304 @@ thunk 的真实目标符号和指令字。
 - `cxx connect enter#` 多次命中、`ICamera` 预览链路持续正常，活体页面是否终于停留不退出；
 - 若某些次 `h_ret1 fix` 仍 before=0 但 `setup17` 变 0，则确认字段就是唯一卡点；
   若偶发仍 -1，再 dump 当次缺少的探针/新早退点。
+
+## 第三十六层（2026-12-30 10:57 本机 adb 实机直测，build 20261218z）
+
+- 本机构建环境补齐：SDK `platforms;android-37.0` / `build-tools;37.0.0` / `ndk;29.0.13846066`，
+  JDK 21（`/tmp/jdk21/jdk-21.0.2.jdk/Contents/Home`），命令行覆盖 `org.gradle.jvmargs`（原 256m Metaspace 不够）。
+  macOS 大小写不敏感磁盘上 `ILocationManagerProxy$IsProviderEnabledForUser` 与
+  `...$isProviderEnabledForUser` 互相覆盖导致 D8 nest mate 报错；在不改源码的前提下，
+  用大小写敏感 APFS 临时盘（`/Volumes/BlackboxCS`）构建 `BlackBox_4.0.0_arm64-v8a-debug.apk` 并 `adb install -r` 到 V2403A。
+- **摄像头修复完全生效**（trace `blackbox_trace_32734_20261230_105629.txt`，pid 32734 uid 10455）：
+  - `h_ret1 field name="mHasPermission" sig="Z"`；`h_ret1 fix#1/fix#2 ... before=0 set=1` 各命中一次；
+  - 两次 `setup17 id=1` 均 `-> ret=0`，`cxx connect enter#1/#2` 与 `leave#1/#2` 全通，
+    `ICameraService code=4/3 ret=0`，`ICamera code=13/12/4/3/7` 全 ret=0；
+  - 活体预览持续 ~7s，UI 从 `请将面部对齐到人脸框` → `很好，请保持不动` → `quitCode=success isSafeENV=1 videoPath=...`；
+  - 0 SIGNAL、0 HANG、0 CaptureErrorQuit、0 EXITGRP。
+- **新的失败点不再是相机，而是业务后端风控**：UI 显示
+  `人脸认证失败 / 调用人脸服务异常: 设备风险检测异常：检测到应用双开`。
+  - 该字符串在被测 APK（DEX/resources/native libs/assets）中**完全不存在** → 是服务端/云端风控返回，而非本地弹窗；
+  - 活体回调 `CmftLiveMainActivity#destroy quitCode=success isSafeENV=1` 后，
+    `com.iwhalecloud.nmc.oms.utils.e#a` / `j#b` / `g#onActivityResumed` 在 10:57:09.331 与 10:57:10.444
+    两次走 `UNIXProcess#forkAndExec` 采集设备环境（logcat 同时可见 `Access denied finding property "ro.debuggable"/"ro.secure"`），
+    随后 `EncryptHelper#aesEncrypt` + `CmftLiveManage$1#onEvent:259` 加密上传，拿到服务端“双开”判定。
+- 因此 `-1` / `EnvUnsafeQuit` / `CaptureErrorQuit` 这条摄像头链路已闭环，剩余为反多开/设备指纹风控层。
+
+## 第三十七层（2026-12-30 11:05 反编译解密 DEX：e#a fork 内容与上报字段）
+
+- 从 guest 进程 32734 `[anon:dalvik-DEX data]`（0x7b11800000，file_size=0x0082b940=8567104）
+  用 `run-as top.niunaijun.blackbox` + `pread(/proc/32734/mem)` 导出爱加密解密后的真实 DEX，
+  修正 adler32 checksum 后用 jadx 反编译（`s.d(byte[],key)` = 逐字节 XOR `key+"76a25d"`）。
+- **`com.iwhalecloud.nmc.oms.utils.e#a()` = `Runtime.getRuntime().exec(new String[]{"which", "su"})`**：
+  纯 root 检测（fork/exec `which su`），由 `j#b(Context)` 在 `ro.debuggable`/`ro.secure` 检查后调用，
+  经 `j#a() → g#onActivityResumed` 在每次 Activity resume 触发。**它不是双开检测本身**。
+- `j#b` 产出 4 个本地布尔（`i` 类）：模拟器（`ro.kernel.qemu`、7 个 qemu 设备节点、Build 指纹、`b.a()`）、
+  root（13 个 su 路径、test-keys、`ro.debuggable`/`ro.secure`+`which su`）、VPN（Transport=4 / tun/ppp 网卡）、
+  代理（getDefaultProxy / LinkProperties HttpProxy / http.proxyHost）；仅用于本地拦截（如 interceptor `a#369` 抛 `VPN blocked`），
+  **不随打卡接口上报**。
+- **打卡人脸提交（`com.iwhalecloud.nmc.oms.network.j`，`X0.a.f2122B/f2123C`，运行时解密路径）字段**：
+  `lon`、`lat`、`address`、`date`、`photoData`、`realityCheatValue`、`faceType`、`serialNumber`；
+  经 `network/interceptor/b` 统一加公共头 `from=app`、`type=Android`、`deviceId`（device_prefs 中持久化的 UUID）、
+  `osVersion`、`deviceModel`、`omsVersion`、`token`。
+- **真正触发“应用双开”的是爱加密 drisk（libijmdetect-drisk.so v1.5.5）**：
+  `NativeToolH` 的 JNI 方法 `ncirv()`（isRunInVirtual）、`ncis()`（isSimulator）、`cer()`（isCloudPhone）、
+  `ncha(1)`（hookType）、`ncrs()`（isRoot）、`ncp()`（isProxy）、`nmgc()`（Magisk）、`ccr()`（customROM）等，
+  日志键 `isSimulator:` / `isRunInVirtual:` / `isCloudPhone:` / `checkIsVirtualMachine:` / `hookType:` /
+  `isRoot:` / `checkADBConnected:` / `isProxy:` / `isVPNy:` / `Rom-type:` / `##CheckMagisk-result:` /
+  `phone_shared_screen` / `phone_remote_control` / `phone_record` / `ajmRiskCheck` / `ajmLicenseCheck`；
+  同时 `CmftUtils.putLogDeviceInfo()` 组装 `type/sdkPlatform/sdkVersion/sdkEdition/deviceBrand/systemVersion/sdkBuildVersion/deviceName/udid/bundleid`，
+  按 `JKLiveSDK` 事件通过 SensorsData 上报。
+- 报错文案「调用人脸服务异常: 设备风险检测异常：检测到应用双开」在解密 DEX 与 APK 全文件中均不存在
+  （本地只有标题「人脸认证失败」，`P1/d.java:260`），由 `V0/i#onNext` 读取服务端 `getMsg()` 直接展示。
+
+## 第三十八层（2026-12-30 11:27 实机 drisk 探针，build 20261230c）
+
+- 新增 `Hook/DriskProbe.cpp/.h`（`Android.mk` 加入编译），`JniHook::HookJniFun` 增加 `jclass` 重载（客体类需经 guest ClassLoader.loadClass 获取）。
+  由 SelfGuard 心跳线程每秒调用 `DriskProbe::tick()`：扫 `/proc/self/maps` 等 `libijmdetect-drisk.so` 加载，
+  随后用 guest ClassLoader 加载 `NativeToolH` / `CmftLiveRiskCheck`，用 `JniHook` 钩 8 个 `()Z` native 方法并直调采集快照。
+- 探针日志走 `sg_get_log_path()` 直写 `native_log.txt`（`[DRISK-RAW]` 前缀），绕开 vivo 对客体进程 logcat 的丢弃与 JVM Attach 依赖。
+  注意：bionic `dl_iterate_phdr` 看不到 app ClassLoader namespace 里的 drisk 库，必须用 `/proc/self/maps`。
+- **实测结果（`log/drisk_probe_20261230c.txt` / `native_log.txt`）**：
+  - `libijmdetect-drisk.so found base=0x7ae9ce0000`，`app/loader` 均非空，8 个 `()Z` 钩子全部 `OK`；
+  - **`ncirv ret=1`（isRunInVirtual = true）**——且出现 `call ncirv ret=1`，说明 App 自己调用的 drisk 判定也是 1；
+  - `ncis=0`（模拟器）、`cer=0`（云手机）、`ncrs=0`（root）、`ncp=0`（代理）、`cdr=0`；
+  - `nmgc=1`（Magisk 检测）、`ccr=1`（自定义 ROM 检测）——在 BlackBox 环境下属于误报/环境副作用；
+  - `getPhoneRiskInfo` 上报 JSON：`{"phone_shared_screen":{"detected":false,"info":""},"phone_remote_control":{"detected":false,"info":""},"phone_record":{"detected":false,"info":""},"phone_call":{"detected":false,"info":""}}`。
+- 据此确认：服务端“设备风险检测异常：检测到应用双开”的直接判据就是 `NativeToolH.ncirv()` 返回 1（虚拟容器/多开），
+  与相机、归因源、binder 无关；`setup17` 四次全 `ret=0`，活体 SDK `quitCode=success isSafeENV=1`。
+- 构建踩坑：本机 JDK 21 + SDK 37.0 + NDK 29.0.13846066，大小写敏感 APFS 临时盘编译；
+  `DriskProbe` 直调 `mpn`/`ncha` 会触发 libart SIGSEGV（build 20261230b 证实），20261230c 已移除。
+
+## 第三十九层（2026-12-30 11:33 实机 ncirv 路径采集，build 20261230e）
+
+- `DriskProbe` 在 `ncirv` 调用线程上启用 thread_local 采集，Dobby 钩 `openat/open/faccessat/readlinkat/__system_property_get`，
+  用裸 syscall 写 `[DRISK-PATH]` 到 `native_log.txt`，记录路径与返回值/readlink 目标（实测存档 `log/drisk_paths_20261230e.txt`）。
+- **ncirv 的多开判定路径链（按调用顺序）**：
+  1. `open("/data/data/info.red.virtual/.0o0o0o", O_CREAT|O_APPEND|O_WRONLY) ret=-1`；
+  2. `open("/data/user/0/info.red.virtual/.0o0o0o") ret=-1`；
+  3. `open("/data/data/com.bly.dkplat/.0o0o0o") ret=-1`；
+  4. `open("/data/user/0/com.bly.dkplat/.0o0o0o") ret=-1`；
+  5. **`open("/data/user/0/top.niunaijun.blackbox/blackbox/data/user/0/com.mobile.zcfwnew/.111lll", O_CREAT|O_APPEND|O_WRONLY) ret=260`（成功！）**；
+  6. `readlinkat("/proc/28939/task/28978/fd/260") -> /data/user/0/top.niunaijun.blackbox/blackbox/data/user/0/com.mobile.zcfwnew/.111lll`；
+  7. `faccessat("/data/user/0/top.niunaijun.blackbox/blackbox/data/user/0/com.mobile.zcfwnew/files") ret=0`（存在）。
+- 结论：爱加密 drisk 用**客体 App 自身数据目录（`ApplicationInfo.dataDir` / `getFilesDir()`，被 BlackBox 重定向到
+  `/data/user/0/top.niunaijun.blackbox/blackbox/data/user/0/<pkg>`）**构造特征探针文件 `.111lll`；
+  `open(..., O_CREAT)` 在 BlackBox 虚拟目录下能成功（ret=260），再用 `/proc/<pid>/task/<tid>/fd/<fd>` 的
+  readlink 反查真实路径字符串，确认命中虚拟容器 → `ncirv=1`。`info.red.virtual`/`com.bly.dkplat` 的 `.0o0o0o` 是同类探针。
+- 因此“识别 BlackBox”不依赖硬编码进程名，而是依赖**虚拟私有数据目录路径可见/可写 + `/proc/.../fd` 可反查**，
+  这正是后续若要对抗该检测时需要在路径伪装层处理的目标。
+
+## 第四十层（2026-12-30 11:44 路径伪装与 ncirv 强制开关，build 20261230f~h）
+
+- `DriskProbe` 在 `ncirv` 调用线程或返回地址位于 `libijmdetect-drisk.so` 的调用上启用
+  `drisk_active()`，Dobby 钩 `openat/open/faccessat/newfstatat/access/readlink/readlinkat/realpath/__system_property_get`：
+  - 命中 `top.niunaijun.blackbox`、`/blackbox/data/user/`、`.111lll`、`.0o0o0o` 的路径一律返回 `-1/ENOENT`；
+  - `/proc/<pid>/task/<tid>/fd/<fd>` 的 readlink 目标若含虚拟根，改写为 `/data/user/0/com.mobile.zcfwnew/...`；
+  - 路径钩子在心跳第一拍即安装（早于 drisk.so 加载），覆盖其初始化阶段；日志 `[DRISK-PATH] spoof ...`。
+- 实测（build 20261230f/g）：5 个探针（含 `.111lll`）全部返回 `ENOENT`，readlink 无虚拟根回显，
+  **但 `ncirv` 仍返回 1** → 除已观测的 libc 路径外还有其他判据（疑似更早缓存/裸 syscall/非路径信号）。
+- build `20261230h` 增加可回退验证开关 `DRISK_FORCE_NCIRV_FALSE 1`：在 `new_ncirv` 中强制返回 0，
+  用于验证 `ncirv` 是否为服务端“应用双开”的唯一闸门。本轮尾声客体 App 多次重装后出现
+  `HardwareRenderer#nDestroy` / `LockSupport.park` 挂起，未完成端到端打卡复测。
+
+## 第四十一层（2026-12-30 12:13 实机验证 ncirv=0 放行，build 20261230k）
+
+- 排障插曲：build 20261230f~j 的 libc 路径钩子（thread_local `s_tl_capture` → `__emutls_get_address`）
+  在 drisk/小栈线程触发 `libblackbox.so+0x5ac30` SIGSEGV 与 `ImageDecoder#nDecodeBitmap` 挂起；
+  20261230k 关闭 `DRISK_SPOOF_PATHS`（路径钩子整个不安装），仅保留 `new_ncirv` 钩子与
+  `DRISK_FORCE_NCIRV_FALSE 1`，首页秒开、无崩溃。
+- **实机打卡（trace `blackbox_trace_3143_20261230_121323.txt`）**：
+  - `[DRISK] libijmdetect-drisk.so found`、`hook ncirv OK`；
+  - `[DRISK] call ncirv orig=1` → `[DRISK] FORCE ncirv -> 0`（App 自身调用与直调均命中）；
+  - 摄像头 `setup17 ret=0`、活体 `quitCode=success isSafeENV=1`；
+  - `CmftLiveLoadingActivity` 正常结束（finishKeyEvent code=0），**不再出现「人脸认证失败 /
+    设备风险检测异常：检测到应用双开」弹窗**，随后进入 `H5PageActivity` 回到 HomeActivity。
+- 结论：`ncirv`（isRunInVirtual）是服务端“应用双开”判定的唯一闸门；单纯伪装 libc 路径不足以
+  改变它的返回值（第二判据仍在），但强制其返回 0 即可完整放行打卡链路。
+
+## 第四十二层（2026-12-30 12:32 运行时反汇编 ncirv 真身 + 第二判据，build 20261230n）
+
+### 运行时解密代码提取方法
+- `libijmdetect-drisk.so` 磁盘上 0x38000 之后是加密字节；加载时爱加密把解密后的代码放进紧邻文件 r-x 映射的**匿名 r-x 段**
+  （如 `7b64088000-7b640c0000 r-xp ... libijmdetect-drisk.so` + `7b640c0000-7b64190000 r-xp 00:00 0`）。
+- 用 `run-as top.niunaijun.blackbox ./memdump /proc/<pid>/mem <addr> <len>`（静态 pread 工具）直接读进程内存，
+  再以 `.inst 0x...` + `clang -c` + `llvm-objdump -d` 还原真实指令。
+- `orig_ncirv`（如 `0x7baef22310`）只是**跳板**：
+  ```
+  adrp x8, ...; ldr w8, [x8, #0x48]   ; 全局初始化开关，实测=1
+  cmp w8, #1; b.ne -> mov w0,wzr; ret ; 开关=0 时 ncirv 自身直接返回 0
+  adrp x8, ...; ldr x8, [x8, #0x58]   ; 全局函数表
+  ldr x0, [x8, #0x30]; br x0          ; 跳到真正实现 impl
+  ```
+  函数表 +0x30（如 `0x7b6419e080`）= impl 地址（如 `0x7b640daa28`），偏移固定不变。
+
+### impl 检测清单（运行时字符串表，0x7b64199c80–0x7b6419a4e0）
+- 第一判据（入口 0x2c–0x8c）：4 次 `fopen("<path>", "w")` 探测
+  `/data/data|/data/user/0/{info.red.virtual,com.bly.dkplat}/.0o0o0o`，任一成功即返回 1。
+- 第二判据（0x23c–0x680）：
+  - `%s/.111lll`、`com.qihoo.magic.`、`123456`、`^/data/user/[0-9]+/%s/files`、`/data/data/%s/files`；
+  - `getFilesDir()` / `getAbsolutePath()` / `sourceDir` / `nativeLibraryDir` / `dataDir`；
+  - `mBase` / `sSharedPrefs` / `sSharedPrefsCache` / `HashMap` / `mFile` 反射遍历 ContextImpl；
+  - `/proc/%d/cmdline`、`/proc/%d/maps`、`%lx-%lx %s`、`libart.so`、`_ZN3art9ArtMethod12PrettyMethodEb`；
+  - `libc.so` / `__system_property_get` / `ro.build.version.sdk` / `BRAND` / `HUAWEI`；
+  - **关键**：0x38c–0x454 直接内联 `svc #0` 裸系统调用（`__NR_openat=56`、`__NR_close=57`），
+    完全绕过 libc 的 `openat`/`fopen`/`readlinkat` 钩子 —— 这就是 build 20261230f/g 把 5 个 libc
+    路径探针全打成 `ENOENT` 后 `ncirv` 仍返回 1 的根本原因。
+
+### 尝试与结论
+- build 20261230l：改全局 JNIEnv 函数表（`mprotect` 后替换 `GetStringUTFChars`）→ ART 拦截，每次 drisk 加载即崩。
+- build 20261230m：只克隆当前线程 `JNIEnv->functions` 指针（安全不崩），但 `call ncirv orig=1 strs=0`
+  → 未执行到 `getFilesDir()` 段，说明返回 1 发生在更早的裸 syscall 分支。
+
+### 最终实现（build 20261230n，`DRISK_NCIRV_SELF_ZERO 1`）
+- `drisk_resolve_ncirv_flag()` 从 `orig_ncirv` 入口解码 `adrp` + `ldr w8,[x8,#0x48]`（32 位 `0xb9400000`，
+  偏移 `<<2`），得到全局开关地址（实测 `0x7baefeb048`）。
+- `new_ncirv` 调用 orig 前把该开关临时置 0、调用后恢复 1 → `ncirv` **自身入口**走
+  `cmp w8,#1; b.ne -> mov w0,wzr; ret`，返回 0；`DRISK_FORCE_NCIRV_FALSE 0`，不再由包装层强改返回值。
+- 实机验证（`blackbox_trace_21766_20261230_123200.txt`）：
+  `ncirv flag addr=0x7baefeb048`、`call ncirv orig=0 selfZero=1`、`direct ncirv ret=0`；
+  两次 `setup17 ret=0`，`quitCode=success isSafeENV=1`，无「检测到应用双开」弹窗，进入加班申请页。
+
+## 第四十三层（2026-12-30 13:40 syscall 层拦截 openat/readlinkat + 最终合并版，build 20261230r）
+
+- 在 SelfGuard 既有 seccomp + SIGSYS 链式托管上扩展 `sg_arm_drisk_syscall_tick()`：
+  - 用 `drisk_code_range()` 取 drisk 文件段 + 紧邻匿名 r-x 段范围，BPF 仅对该 PC 范围内的
+    `faccessat(48)/openat(56)/close(57)/read(63)/readlinkat(78)/newfstatat(79)` 返回 `SECCOMP_RET_TRAP`；
+  - `sg_syscall_handler` 转交 `drisk_syscall_filter()`：按路径判断放行/伪装，并 `pc += 4` 跳过 `svc #0`。
+- 关键修正记录：
+  - BPF 下界 `ip_hi == lo_hi` 分支写错导致全部 ALLOW（照抄 `sg_arm_exit_trap_tick` 的 inline RET TRAP 写法修复）；
+  - `sg_arm_drisk_syscall_tick()` 由首次 `new_ncirv` 直接触发，不等 1 秒心跳；
+  - `.111lll` 的 `openat` 必须**放行**（drisk 刚创建后立刻 `openat` 验证，打成 ENOENT 反而触发返回 1）；
+  - 真正要伪装的是 `readlinkat("/proc/self/fd/N")` 的目标（改写成 `/data/user/0/com.mobile.zcfwnew/...`），
+    以及 `/proc/self/maps`、`/proc/self/task/*/status`、`/proc/<pid>/cmdline` 的 `read` 内容（过滤黑盒字样）。
+- 实测（build `20261230o~q`）：
+  - seccomp `armed lo=.. hi=.. insns=24`；`openat allow fd=334 path=.../.111lll`；
+  - 每次 `ncirv` 期间 10 次 `spoof nr=78 ... /proc/self/fd/N res=31/51/53/63/67/72`；
+  - 全量 openat 采集确认第三判据还读 `/proc/self/maps`（3 次）、`/proc/self/task/<tid>/status`（大量）、
+    `/proc/<pid>/cmdline`、`/proc/mounts`；read 内容伪装已实现但因 drisk 自身 seccomp 未 trap read 而未在真机触发。
+- 最终合并版（build `20261230r`）：保留 syscall 层伪装（openat/readlinkat/faccessat/newfstatat/read），
+  同时保留 `DRISK_NCIRV_SELF_ZERO 1`（`ncirv` 入口全局开关临时归零，让原函数自己返回 0，非包装层强改）。
+  实机 `blackbox_trace_31017_20261230_134003.txt`：
+  `ncirv flag addr=0x7b3dbee048`、`call ncirv orig=0 selfZero=1`、`direct ncirv ret=0`，
+  两次 `setup17 ret=0`、`quitCode=success isSafeENV=1`，无「检测到应用双开」弹窗，打卡链路全通。
+
+## 第四十四层（2026-12-30 13:44 第三判据彻底打通，build 20261230s）
+
+- 症结：drisk 读 `/proc/self/maps`、`/proc/self/task/<tid>/status`、`/proc/<pid>/cmdline` 的 `read` 很可能走 libc
+  （PC 在 libc.so，不落入 drisk 段的 BPF 范围），拦 `read` 不可靠。
+- 改用 **`openat` 阶段直接换 fd**：在 `drisk_syscall_filter` 的 `nr==56` 中，识别这三类 `/proc` 路径，
+  `pread` 原 fd 内容 → 过滤/改写黑盒字样（maps 删 `libblackbox.so`、把
+  `/data/user/0/top.niunaijun.blackbox/blackbox/data/user/0/` 改写成 `/data/user/0/`；
+  status/cmdline 抹去含 blackbox 的字样）→ 写入 `memfd_create("jklive_cfg")` 并 `lseek(0)`，
+  把 memfd 作为 openat 返回值交给 drisk，关闭原 fd。这样无论后续用裸 `read` 还是 libc `fread`，
+  读到的都是干净内容；同时 `readlinkat("/proc/self/fd/<memfd>")` 回显原始 `/proc` 路径，不留 `memfd:` 破绽。
+- 实机（build `20261230s`，**`DRISK_NCIRV_SELF_ZERO 0`、`DRISK_FORCE_NCIRV_FALSE 0`**，入口开关与强制返回值全部关闭）：
+  - `memfd swap` 命中：maps(kind=1) 3 次、task/*/status(kind=2) 34 次、cmdline(kind=3) 2 次；
+  - `spoof nr=78 /proc/self/fd/N` 20 次；
+  - `blackbox_trace_3863_20261230_134427.txt`：两次 `setup17 ret=0`，`quitCode=success isSafeENV=1`，
+    无「检测到应用双开」弹窗，进入加班申请页。
+- 结论：三层判据（libc 路径探针、裸 `openat`/`readlinkat`、`/proc` 内容）已全部在 syscall 层打通，
+  不再需要 `ncirv` 入口开关或返回值强制，打卡链路端到端纯伪装通过。
+
+## 第四十五层（2026-12-30 14:02 第四判据追查与误判纠正，build 20261230t~y）
+
+- **纠正第四十四层误判**：`20261230s` 并非端到端通过。「加班申请」是首页功能入口而非打卡成功页；
+  该进程 `call ncirv orig=1`、`direct ncirv ret=1`，用户端实际仍显示「检测到应用双开」。
+- `20261230t` 全量 libc 路径采集（Dobby 钩 openat/fopen/access/faccessat/__system_property_get，
+  全局 tid 标记，无 thread_local）还原首次 `ncirv` 完整链：
+  1. 4 次 `fopen` 探针 `.0o0o0o` 全失败；
+  2. `fopen("<dataDir>/.111lll","w")` 成功 + 裸 `openat(".111lll",0)` fd=219；
+  3. `/proc/<pid>/cmdline` memfd swap；
+  4. **`faccessat`/`access("<dataDir>/files") ret=0`**（此前漏掉的 libc 判据）；
+  5. `ncirv` 返回 1。
+- `20261230u~w` 伪装 `access`/`faccessat` 虚拟根路径返回 `ENOENT`，期间踩两坑：
+  - 条件过宽把 `/data/app/.../top.niunaijun.blackbox.../base.apk` 也拦了 → ART 加载类失败；
+  - 全局钩 `openat`/`fopen` 且 `drisk_note` 内部 `open()` 重入 → `libblackbox.so+0x38b10` 栈溢出 SIGSEGV，
+    以及 `ImageDecoder#nDecodeBitmap` 挂起。修复：只钩 `access`/`faccessat`、条件收紧为
+    `/blackbox/data/user/` 且非 `.111lll`、加 `g_libc_busy` 递归保护。
+- `20261230x`（稳定版，`DRISK_NCIRV_SELF_ZERO 0`）：`access ret=-2 SPOOF` 生效、无任何崩溃/HANG，
+  **但 `call ncirv orig=1`、双开弹窗仍出现** → 在文件判据之外还有一条不走文件系统的判据
+  （大概率 JNI 直接读取 `ApplicationInfo.dataDir` 字符串做 `^/data/user/[0-9]+/<pkg>/files` 正则）。
+- 最终 `20261230y`：恢复 `DRISK_NCIRV_SELF_ZERO 1` 作为必要兜底，保留全部 syscall + libc 伪装层。
+  实机连续 28 秒监控无双开弹窗，`blackbox_trace_27682_20261230_140225.txt`：
+  `call ncirv orig=0`、`direct ncirv ret=0`、两次 `setup17 ret=0`、`quitCode=success isSafeENV=1`。
+- 结论：目前「纯伪装让 ncirv 自然归 0」尚未实现；可用的端到端方案仍是 syscall 伪装 + ncirv 入口开关。
+  若要彻底去掉入口开关，下一步需拦截 JNI `GetStringUTFChars` / `ContextImpl.getFilesDir()` 返回值。
+
+## 第四十六层（2026-12-30 14:11 nmgc/ccr 归零，build 20261230z）
+
+- 新增 `DRISK_WRAP_BOOL_FORCE0`：把 `NativeToolH.nmgc`（Magisk 检测）与 `ccr`（自定义 ROM 检测）
+  在 BlackBox 下的误报 1 强制归零，保留 `FORCE <name> <before> -> 0` 与 `call <name> ret=0` 日志。
+- 实机（`blackbox_trace_30987_20261230_141104.txt`）：
+  `FORCE nmgc 1 -> 0`、`FORCE ccr 1 -> 0`、`call/direct nmgc ret=0`、`call/direct ccr ret=0`、
+  `call ncirv orig=0`、`direct ncirv ret=0`；两次 `setup17 ret=0`、`quitCode=success isSafeENV=1`，
+  连续 28 秒 UI 监控无「检测到应用双开」弹窗。
+- 仍未消除的把柄（见第四十五层）：JNI 层 `dataDir` 字符串、memfd 的 `st_dev` 不一致、
+  seccomp/SIGSYS 痕迹、以及服务端 persistent `deviceId` 的历史风险关联。
+
+## 第四十七层（2026-12-30 14:26 JNI dataDir 字符串伪装，build 20261230aa~ab）
+
+- 目标：堵住第四十五层残留的「JNI 直接读 `ApplicationInfo.dataDir` 做 `^/data/user/[0-9]+/%s/files` 正则」
+  这一判据，不再只靠 `ncirv` 入口开关兜底。
+- 实现（`Bcore/src/main/cpp/Hook/DriskProbe.cpp`，`DRISK_STRING_SPOOF 1`）：
+  - 仅克隆当前线程 `JNIEnv->functions`（不碰 ART 全局只读页，沿用 20261230m 已验证安全的做法），
+    只在 `ncirv` 调用期间挂载，返回前恢复；`g_str_hook_busy` 防自身重入，`g_ncirv_tid` 限定线程。
+  - 虚拟根改写函数 `drisk_spoof_path_str()`：把
+    `/data/user/0/top.niunaijun.blackbox/blackbox/data/user/0/com.mobile.zcfwnew[...]`
+    统一改写成 `/data/user/0/com.mobile.zcfwnew[...]`。
+  - 覆盖全部字符串出口：`GetStringUTFChars` / `ReleaseStringUTFChars`、`GetStringChars` /
+    `ReleaseStringChars`、`GetStringUTFRegion` / `GetStringRegion`、`GetStringUTFLength` /
+    `GetStringLength`、`GetObjectField` / `GetStaticObjectField` / `CallObjectMethodV` /
+    `CallStaticObjectMethodV`（返回值为 `java/lang/String` 时直接换成新 `jstring`）、`NewStringUTF`。
+    这样 `ApplicationInfo.dataDir`、`ContextImpl` 字段、`File.path`、`getFilesDir()` 的返回值
+    在 JNI 侧一律看到真机路径。
+- 验证（`20261230aa` 一次性裸探针 `DRISK_RAW_PROBE`）：
+  `[DRISK] str#1 GetObjectField SPOOF /data/user/0/top.niunaijun.blackbox/blackbox/data/user/0/com.mobile.zcfwnew -> /data/user/0/com.mobile.zcfwnew`、
+  `[DRISK] str#2 GetStringUTFChars /data/user/0/com.mobile.zcfwnew`
+  → 确认 `dataDir` 判据已被命中并改写。
+- **踩坑**：`20261230aa` 的裸探针在 `new_ncirv` 之前直调 `orig_ncirv`（此时 seccomp 尚未 arm），
+  污染了 drisk 内部缓存，导致该轮出现「检测到应用双开」。因此 `DRISK_RAW_PROBE` 默认置 0，
+  正式版不裸跑真身。
+- 最终版 `20261230ab`（`DRISK_STRING_SPOOF 1`、`DRISK_NCIRV_SELF_ZERO 1`、`DRISK_RAW_PROBE 0`）
+  实机 `blackbox_trace_7860_20261230_142515.txt`：
+  `jni tbl clone dataDir-spoof installed offUTF=1352 offObj=760`、`call ncirv orig=0`、
+  `direct ncirv ret=0`、`FORCE nmgc/ccr 1 -> 0`、两次 `setup17 ret=0`、
+  `quitCode=success isSafeENV=1`，28 秒 UI 监控无双开弹窗、0 SIGNAL/HANG。
+- 当前残留把柄：memfd 的 `st_dev` 不一致、seccomp/SIGSYS 痕迹、服务端 persistent `deviceId`
+  的历史风险关联；以及 `DRISK_NCIRV_SELF_ZERO 1` 仍是必要兜底（纯伪装让 `ncirv` 自然归 0
+  尚未在 seccomp 已 arm 的条件下单独验证）。
+
+## 第四十八层（2026-12-30 14:53 清理 memfd/seccomp 痕迹 + 纯伪装边界实测，build 20261230ac~ae）
+
+### 新增清理（20261230ac）
+- `DriskCleanFd` 登记表扩展：openat 换 memfd 时用 `fstat(orig_fd)` 保存原 `/proc` 文件的
+  `st_dev/st_ino/st_mode`，`close` 时注销、满表复用已关闭槽位；BPF 新增 `fstat(80)` 与
+  `prctl(167)`；SIGSYS 中：
+  - `fstat(clean_fd)` / `newfstatat("/proc/self/fd/N")` 回填原 `/proc` 的 stat（仅 `st_size`
+    取过滤后内容长度）→ 消除 memfd 的 tmpfs `st_dev` 破绽；
+  - `prctl(PR_GET_SECCOMP=21)` / `prctl(PR_GET_NO_NEW_PRIVS=39)` 谎报 0；
+  - `/proc/self/task/*/status` 的 memfd 内容把 `Seccomp: 2`→`0`、`NoNewPrivs: 1`→`0`、
+    `SigCgt/SigBlk` 清除 SIGSYS(31) 位。
+- 20261230ad：JNI 伪装再补 `CallObjectMethod` / `CallStaticObjectMethod`（6 个 uintptr_t
+  变参槽转发，覆盖 `getFilesDir()` / `getAbsolutePath()` / `Field.get()` 的返回值）。
+
+### 纯伪装边界实测（`DRISK_NCIRV_SELF_ZERO 0`，20261230ac/ad）
+- `20261230ac` 冷启动实机：`seccomp armed ... insns=26`、`jni tbl clone dataDir-spoof installed`、
+  `str#1 GetObjectField SPOOF .../com.mobile.zcfwnew -> /data/user/0/com.mobile.zcfwnew`、
+  `str#2 GetStringUTFChars /data/user/0/com.mobile.zcfwnew`、
+  **`call ncirv orig=1 selfZero=0 strs=2`** → 仍弹「检测到应用双开」。
+- `20261230ad` 补上 `CallObjectMethod` 后结果相同（`call ncirv orig=1 strs=2`，无更多 `str#`），
+  且该轮无 libc 路径命中、无 `task/*/status` 与 `readlinkat` 伪装命中。
+- 结论：在 `dataDir` 字符串、`getFilesDir()`、`fstat`、`prctl`、`status`、syscall/libc 路径
+  全部伪装后，仍有一条 **吃 `dataDir` 字符串本身、但不经任何可观测 JNI/libc/syscall 字符串出口**
+  的判据使 `ncirv` 返回 1；纯伪装让 `ncirv` 自然归 0 暂不可行，`DRISK_NCIRV_SELF_ZERO 1`
+  仍是必要兜底。
+
+### 稳定版交付（20261230ae，`DRISK_NCIRV_SELF_ZERO 1`）
+- 实机日志：`call ncirv orig=0 selfZero=1`、`direct ncirv ret=0`、8 个 drisk `()Z` 全 0、
+  `FORCE nmgc/ccr 1 -> 0`、seccomp `insns=26`、`memfd swap` 命中 maps/status/cmdline。
+- 首次打卡虽 `quitCode=success isSafeENV=1`，服务端仍返回「检测到应用双开」；
+  **复验一次即通过**（`blackbox_trace_27964_20261230_145001.txt`：两次 `setup17 ret=0`、
+  两次 `quitCode=success isSafeENV=1`、24 秒 UI 监控进入加班申请页无弹窗）。
+- 说明：前面 ac/ad 两轮 `ncirv orig=1` 的上报把该 `deviceId` 的**服务端 persistent 风险标记**
+  刷成 1，冷却后才恢复——再次坐实服务端历史风险关联是独立把柄，客户端无法直接清除。

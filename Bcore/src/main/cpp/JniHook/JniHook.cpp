@@ -146,6 +146,17 @@ JniHook::HookJniFun(JNIEnv *env, const char *class_name, const char *method_name
         env->ExceptionClear();
         return false;
     }
+    bool ok = HookJniFun(env, clazz, method_name, sign, new_fun, orig_fun, is_static);
+    env->DeleteLocalRef(clazz);
+    return ok;
+}
+
+bool
+JniHook::HookJniFun(JNIEnv *env, jclass clazz, const char *method_name, const char *sign,
+                    void *new_fun, void **orig_fun, bool is_static) {
+    if (HookEnv.art_method_native_offset == 0 || clazz == nullptr) {
+        return false;
+    }
     jmethodID method = nullptr;
     if (is_static) {
         method = env->GetStaticMethodID(clazz, method_name, sign);
@@ -154,7 +165,7 @@ JniHook::HookJniFun(JNIEnv *env, const char *class_name, const char *method_name
     }
     if (!method) {
         env->ExceptionClear();
-        ALOGD("get method id fail: %s %s", class_name, method_name);
+        ALOGD("get method id fail: jclass %s", method_name);
         return false;
     }
     JNINativeMethod gMethods[] = {
@@ -163,12 +174,12 @@ JniHook::HookJniFun(JNIEnv *env, const char *class_name, const char *method_name
 
     auto artMethod = reinterpret_cast<uintptr_t *>(GetArtMethod(env, clazz, method));
     if (!CheckFlags(artMethod)) {
-        ALOGD("Skipping hook for non-native method: %s.%s", class_name, method_name);
+        ALOGD("Skipping hook for non-native method: jclass.%s", method_name);
         return false;
     }
     *orig_fun = reinterpret_cast<void *>(artMethod[HookEnv.art_method_native_offset]);
     if (env->RegisterNatives(clazz, gMethods, 1) < 0) {
-        ALOGE("jni hook error. class：%s, method：%s", class_name, method_name);
+        ALOGE("jni hook error. jclass, method：%s", method_name);
         env->ExceptionClear();
         return false;
     }
@@ -176,7 +187,7 @@ JniHook::HookJniFun(JNIEnv *env, const char *class_name, const char *method_name
     if (HookEnv.api_level == __ANDROID_API_O__ || HookEnv.api_level == __ANDROID_API_O_MR1__) {
         AddAccessFlag((char *) artMethod, kAccFastNative);
     }
-    ALOGD("register class：%s, method：%s success!", class_name, method_name);
+    ALOGD("register class：jclass, method：%s success!", method_name);
     return true;
 }
 

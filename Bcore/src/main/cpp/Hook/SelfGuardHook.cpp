@@ -33,11 +33,13 @@
 #include <jni.h>
 #include "Dobby/dobby.h"
 #include "xdl.h"
+#include "Hook/DriskProbe.h"
 
 #define LOG_TAG "BBoxSelfGuard"
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
 static char g_log_path[512] = {0};
+extern "C" const char *sg_get_log_path() { return g_log_path; }
 static JavaVM *g_vm = nullptr;
 static jclass g_native_core_cls = nullptr;
 static jmethodID g_native_log_mid = nullptr;
@@ -433,6 +435,10 @@ static void *sg_signal_watchdog(void *arg) {
 // 20261218o: 由心跳线程周期扫描 /proc/self/maps，给新出现的 /data/*.so 可执行段
 // 叠加一层只拦 exit_group 的 seccomp 过滤器（见下文 sg_arm_exit_trap_tick）。
 static void sg_arm_exit_trap_tick();
+// 20261230o: drisk 裸 syscall 的 seccomp 过滤器（按路径在 SIGSYS 中伪装）
+extern "C" void drisk_code_range(uintptr_t *lo, uintptr_t *hi);
+extern "C" int drisk_syscall_filter(uintptr_t pc, int nr, uint64_t *regs);
+extern "C" void sg_arm_drisk_syscall_tick();
 
 // 20261218g: 每秒一行 [ALIVE] 直接落 native_log，精确标出进程死亡时刻（不受事件上限影响）
 static void *sg_heartbeat(void *arg) {
@@ -453,6 +459,9 @@ static void *sg_heartbeat(void *arg) {
             }
         }
         sg_arm_exit_trap_tick();
+        sg_arm_drisk_syscall_tick();
+        // 20261230a: drisk 探针（ncirv / getPhoneRiskInfo 返回值与上报字段）
+        DriskProbe::tick(nullptr);
     }
     return nullptr;
 }
@@ -673,6 +682,66 @@ static void sg_arm_exit_trap_tick() {
            bn, g_trapped_n, b.n, sum);
 }
 
+// 20261230o: 仅对 drisk 解密代码段（含紧邻匿名 r-x 段）的裸路径 syscall 设 TRAP，
+// 交给 sg_syscall_handler -> drisk_syscall_filter 按路径决定放行或伪装。
+#if defined(__aarch64__)
+extern "C" void sg_arm_drisk_syscall_tick() {
+    static bool armed = false;
+    if (armed) return;
+    uintptr_t lo = 0, hi = 0;
+    drisk_code_range(&lo, &hi);
+    if (lo == 0 || hi <= lo) return;
+    uint32_t arch = AUDIT_ARCH_AARCH64;
+    SgBpfBuilder b;
+    b.init();
+    b.emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4);
+    b.emit(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, arch);
+    b.emit(BPF_RET | BPF_K, 0, 0, 0x7fff0000u);
+    b.emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0);
+    int L_NR_OK = b.add_label();
+    const uint32_t nrs[] = {48, 56, 57, 63, 78, 79, 80, 167};
+    for (size_t i = 0; i < sizeof(nrs) / sizeof(nrs[0]); i++) {
+        b.jmp(BPF_JMP | BPF_JEQ | BPF_K, nrs[i], L_NR_OK, -1);
+    }
+    b.emit(BPF_RET | BPF_K, 0, 0, 0x7fff0000u);
+    b.bind(L_NR_OK);
+    int L_OUT = b.add_label();
+    int L_LOW = b.add_label();
+    b.emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 12);
+    b.jmp(BPF_JMP | BPF_JGT | BPF_K, (uint32_t) (hi >> 32), L_OUT, -1);
+    b.jmp(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t) (hi >> 32), -1, L_LOW);
+    b.emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 8);
+    b.jmp(BPF_JMP | BPF_JGE | BPF_K, (uint32_t) hi, L_OUT, -1);
+    b.bind(L_LOW);
+    b.emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 12);
+    b.emit(BPF_JMP | BPF_JGT | BPF_K, 0, 1, (uint32_t) (lo >> 32));
+    b.emit(BPF_RET | BPF_K, 0, 0, 0x30000u);
+    b.jmp(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t) (lo >> 32), -1, L_OUT);
+    b.emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 8);
+    b.emit(BPF_JMP | BPF_JGE | BPF_K, 0, 1, (uint32_t) lo);
+    b.emit(BPF_RET | BPF_K, 0, 0, 0x30000u);
+    b.bind(L_OUT);
+    b.emit(BPF_RET | BPF_K, 0, 0, 0x7fff0000u);
+    if (!b.resolve() || b.n > 300) {
+        sg_log("[NATIVE] [DRISK-SYS] bpf build FAIL n=%d", b.n);
+        return;
+    }
+    struct sock_fprog prog;
+    prog.len = (unsigned short) b.n;
+    prog.filter = b.ins;
+    long r = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog);
+    if (r != 0) {
+        sg_log("[NATIVE] [DRISK-SYS] seccomp TSYNC FAIL errno=%d insns=%d", errno, b.n);
+        return;
+    }
+    armed = true;
+    sg_log("[NATIVE] [DRISK-SYS] seccomp armed lo=0x%lx hi=0x%lx insns=%d",
+           (unsigned long) lo, (unsigned long) hi, b.n);
+}
+#else
+extern "C" void sg_arm_drisk_syscall_tick() {}
+#endif
+
 static void sg_syscall_handler(int sig, siginfo_t *info, void *ucontext) {
     ucontext_t *uc = (ucontext_t *) ucontext;
 #if defined(__aarch64__)
@@ -724,6 +793,15 @@ static void sg_syscall_handler(int sig, siginfo_t *info, void *ucontext) {
 #endif
         return;
     }
+#if defined(__aarch64__)
+    // 20261230o: drisk 匿名 r-x 段的裸 openat/readlinkat/faccessat/newfstatat
+    if (drisk_syscall_filter((uintptr_t) pc, sc_nr, (uint64_t *) regs) != 0) {
+        if ((*(uint32_t *) pc & 0xFFE0001Fu) == 0xD4000001u) {
+            uc->uc_mcontext.pc = pc + 4;
+        }
+        return;
+    }
+#endif
     if (sc_nr == SG_NR_RT_SIGACTION) {
         // 20261218g: 内核层锁死致命信号的 rt_sigaction。壳若绕过 libc 符号钩子直接发
         // rt_sigaction syscall 换处理器，在这里拦下并伪装成功，保证我们的处理器不被换走；
@@ -1027,7 +1105,7 @@ static void install_self_guard_hooks() {
         }
         sg_log("[NATIVE] [BOOT] watchdog+heartbeat threads started hb=%d", hbr);
     }
-    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261218z (sigsys-chain + exitgrp-trap + sigdelay; camgot-scan + as-got + nat-dump + callsite + hret1-fix + hret1-each)");
+    sg_log("[NATIVE] [BOOT] SelfGuard rev=20261230ae (sigsys-chain + exitgrp-trap + sigdelay; hret1-each; drisk-probe; dataDir-spoof)");
     LOGW("SelfGuard hooks installed");
 }
 
