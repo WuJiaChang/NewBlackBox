@@ -44,9 +44,27 @@ public class ITelephonyManagerProxy extends BinderInvocationStub {
         return false;
     }
 
-    /** 设备身份优先透传真值：容器只做虚拟定位，不做虚拟手机。伪造的 md5 假 IMEI/IMSI/MEID
-     *  会被企业服务端风控直接拒掉（IMEI==IMSI==MEID 且非 15 位数字），导致业务接口全空。 */
+    /** 20261231: 按 userId 派生格式合法的稳定伪值（IMEI 15位数字+Luhn、MEID 14位hex、
+     *  IMSI 46000 开头15位数字，三者互不相同），避免真实硬件 ID 被服务端关联；
+     *  如需回退到透传真值，把 DEV_FP_ISOLATE 置 false 即可。 */
+    private static final boolean DEV_FP_ISOLATE = false;
+
     private static Object realIdentityOrFallback(Method method, Object who, Object[] args, String what) {
+        if (DEV_FP_ISOLATE) {
+            String fake = null;
+            if ("getDeviceId".equals(what) || "getDeviceIdWithFeature".equals(what) || "getImei".equals(what)) {
+                fake = top.niunaijun.blackbox.utils.DeviceFingerprint.imei();
+            } else if ("getMeid".equals(what)) {
+                fake = top.niunaijun.blackbox.utils.DeviceFingerprint.meid();
+            } else if ("getSubscriberId".equals(what)) {
+                fake = top.niunaijun.blackbox.utils.DeviceFingerprint.imsi();
+            }
+            if (fake != null) {
+                top.niunaijun.blackbox.core.CrashFileReporter.note("[FP] " + what + " -> " + fake
+                        + " uid=" + top.niunaijun.blackbox.utils.DeviceFingerprint.userId());
+                return fake;
+            }
+        }
         try {
             Object result = method.invoke(who, args);
             if (result != null) {

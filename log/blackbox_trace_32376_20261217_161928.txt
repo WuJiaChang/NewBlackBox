@@ -1,0 +1,3 @@
+12-17 16:19:28.140 [BOOT] server-trace installed, target=MediaStore content://media/external/downloads/1000109086 pid=32376 uid=10496
+12-17 16:19:28.142 [VER] perm-loc-fix=20261217i (app-list-cold-start-fallback; no-runtime-query-permission)
+12-17 16:19:28.224 [NATIVE] [CAM] ICameraServiceProxy injected

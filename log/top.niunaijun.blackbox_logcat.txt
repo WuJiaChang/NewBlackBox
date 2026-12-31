@@ -1,0 +1,7 @@
+--------- beginning of main
+12-17 16:17:57.418 29560 29560 I .blackbox:black: key_suspend: WaitForThreadCritical
+12-17 16:17:57.419 29382 29542 E ParceledListSlice: parcel bad, Retrieving 0 items
+12-17 16:17:57.452 29560 29560 I .blackbox:black: key_suspend: WaitForThreadCritical
+12-17 16:17:57.452 29560 29560 I .blackbox:black: Using generational CollectorTypeCC GC.
+12-17 16:17:57.522 29560 29560 E libbinder.Binder: BBinder_init Processname  <pre-initialized>  
+12-17 16:17:57.522 29560 29560 E libbinder.Binder: BBinder_init hasGetProcessName  <pre-initialized>

@@ -2,7 +2,7 @@ package top.niunaijun.blackbox.fake.hook;
 
 import android.util.Log;
 
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 import top.niunaijun.blackbox.BlackBoxCore;
@@ -99,7 +99,7 @@ public class HookManager {
 
     private static final HookManager sHookManager = new HookManager();
 
-    private final Map<Class<?>, IInjectHook> mInjectors = new HashMap<>();
+    private final Map<Class<?>, IInjectHook> mInjectors = new LinkedHashMap<>();
 
     public static HookManager get() {
         return sHookManager;
@@ -110,6 +110,11 @@ public class HookManager {
             addInjector(new IDisplayManagerProxy());
             addInjector(new OsStub());
             addInjector(new IActivityManagerProxy());
+            // 20261217l: 提到最前面注册，避免后面某个代理构造器抛错时
+            // IActivityClientProxy 永远进不了 mInjectors（checkEnv 会变成静默 no-op）。
+            if (BuildCompat.isS()) {
+                addInjector(new IActivityClientProxy(null));
+            }
             addInjector(new IPackageManagerProxy());
             addInjector(new IPermissionManagerProxy());
             addInjector(new ITelephonyManagerProxy());
@@ -181,7 +186,6 @@ public class HookManager {
             addInjector(new ResourcesManagerProxy());
             
             if (BuildCompat.isS()) {
-                addInjector(new IActivityClientProxy(null));
                 addInjector(new IVpnManagerProxy());
             }
             
@@ -254,16 +258,22 @@ public class HookManager {
             try {
                 Slog.d(TAG, "hook: " + value);
                 value.injectHook();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 Slog.d(TAG, "hook error: " + value);
-                
+                // 20261217k: Errors（NoSuchFieldError 等）之前会逃出循环、静默中断后续 hook 安装，
+                // 这里统一兜住并把失败写进 trace，避免再靠 logcat 猜。
+                try {
+                    top.niunaijun.blackbox.core.CrashFileReporter.note(
+                            "[HOOK] fail " + value.getClass().getSimpleName() + " " + e);
+                } catch (Throwable ignored) {
+                }
                 handleHookError(value, e);
             }
         }
     }
 
     
-    private void handleHookError(IInjectHook hook, Exception e) {
+    private void handleHookError(IInjectHook hook, Throwable e) {
         String hookName = hook.getClass().getSimpleName();
         
         
@@ -283,7 +293,7 @@ public class HookManager {
                     Slog.d(TAG, "Attempting to recover hook: " + hookName);
                     hook.injectHook();
                 }
-            } catch (Exception recoveryException) {
+            } catch (Throwable recoveryException) {
                 Slog.e(TAG, "Hook recovery failed: " + hookName, recoveryException);
             }
         }

@@ -11,6 +11,8 @@ import top.niunaijun.blackbox.utils.compat.ContextCompat;
 
 
 public class SystemProviderStub extends ClassInvocationStub implements BContentProvider {
+    // 20261231c: 设备身份全部回真机，置 true 可恢复 android_id 隔离
+    private static final boolean DEV_FP_ISOLATE = false;
     private IInterface mBase;
 
     @Override
@@ -68,6 +70,15 @@ public class SystemProviderStub extends ClassInvocationStub implements BContentP
                 for (int i = 0; i < args.length; i++) {
                     if (args[i] instanceof String) {
                         String key = (String) args[i];
+                        // 20261231: 默认透传真机 ANDROID_ID；仅在 DEV_FP_ISOLATE=true 时隔离
+                        if (DEV_FP_ISOLATE && ("android_id".equals(key) || "ANDROID_ID".equals(key))) {
+                            String fakeId = top.niunaijun.blackbox.utils.DeviceFingerprint.androidId();
+                            top.niunaijun.blackbox.core.CrashFileReporter.note("[FP] android_id -> " + fakeId
+                                    + " uid=" + top.niunaijun.blackbox.utils.DeviceFingerprint.userId());
+                            android.os.Bundle b = new android.os.Bundle();
+                            b.putString("value", fakeId);
+                            return b;
+                        }
                         if ("location_mode".equals(key) || "location_providers_allowed".equals(key)) {
                             boolean fake = top.niunaijun.blackbox.fake.frameworks.BLocationManager.isFakeLocationEnable();
                             top.niunaijun.blackbox.core.CrashFileReporter.note("[SET] settings read " + key + " fake=" + fake);
