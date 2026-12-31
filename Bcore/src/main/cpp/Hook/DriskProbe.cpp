@@ -1,5 +1,6 @@
 #include "DriskProbe.h"
 #include "BoxCore.h"
+#include "Hook/DeviceIdHook.h"
 #include "JniHook/JniHook.h"
 #include "Log.h"
 
@@ -11,6 +12,7 @@
 #define DRISK_STRING_SPOOF 1
 #define DRISK_NCIRV_SELF_ZERO 1   // 20261230ae: 纯伪装仍留一条未知判据，入口开关作兜底
 #define DRISK_RAW_PROBE 0   // 仅诊断：裸跑真身会污染 drisk 内部缓存，正式版必须关闭
+#define DRISK_DEVICE_ID_ISOLATE 0   // 20261231c: 设备身份全部回真机，置 1 可恢复 deviceId 隔离
 #include "Dobby/dobby.h"
 
 #include <android/log.h>
@@ -1129,6 +1131,10 @@ static void drisk_direct_dump(JNIEnv *env) {
 }
 
 void DriskProbe::tick(JNIEnv *env) {
+#if DRISK_DEVICE_ID_ISOLATE
+    // 20261231: deviceId 隔离独立于 drisk 库加载，每秒尝试定位并守护
+    DeviceIdHook::tick(env);
+#endif
     static int s_ticks = 0;
     s_ticks++;
     if (s_ticks == 1) {

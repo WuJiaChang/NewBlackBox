@@ -35,11 +35,18 @@ public class IDeviceIdentifiersPolicyProxy extends BinderInvocationStub {
 
     @ProxyMethod("getSerialForPackage")
     public static class x extends MethodHook {
+        // 20261231c: 默认透传真机 serial；置 true 可恢复按 userId 隔离
+        private static final boolean DEV_FP_ISOLATE = false;
+
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-
-
-            return Md5Utils.md5(BlackBoxCore.getHostPkg());
+            if (DEV_FP_ISOLATE) {
+                String fake = top.niunaijun.blackbox.utils.DeviceFingerprint.serial();
+                top.niunaijun.blackbox.core.CrashFileReporter.note("[FP] getSerialForPackage -> " + fake
+                        + " uid=" + top.niunaijun.blackbox.utils.DeviceFingerprint.userId());
+                return fake;
+            }
+            return method.invoke(who, args);
         }
     }
 }

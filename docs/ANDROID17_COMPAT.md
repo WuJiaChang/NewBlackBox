@@ -1833,3 +1833,120 @@ thunk 的真实目标符号和指令字。
   两次 `quitCode=success isSafeENV=1`、24 秒 UI 监控进入加班申请页无弹窗）。
 - 说明：前面 ac/ad 两轮 `ncirv orig=1` 的上报把该 `deviceId` 的**服务端 persistent 风险标记**
   刷成 1，冷却后才恢复——再次坐实服务端历史风险关联是独立把柄，客户端无法直接清除。
+
+## 第四十九层（2026-12-31 09:38 "加班能过、打卡双开"对照排查，build 20261230ae）
+
+### 现象
+- 用户反馈：加班申请的人脸认证能通过，打卡认证仍提示「设备风险检测异常：检测到应用双开」。
+- 09:34~09:37 实机复现：09:35 打卡签退首轮活体 `quitCode=success isSafeENV=1`、
+  `setup17 ret=0`×2，提交后服务端返回「人脸校验未通过, 调用人脸服务异常: 设备风险检测异常：检测到应用双开」；
+  09:37 点「重新验证」后先报一次「活体检测分数小于置信度阈值」（非双开），紧接着第二轮
+  **「签退打卡成功 / 打卡时间: 2026-12-31 09:37:46」**。
+- 对照昨晚 21:02 的 `blackbox_trace_26496_20261230_210212.txt`：同为**打卡签退**，
+  活体 `quitCode=success isSafeENV=1`，一次通过。
+
+### 结论：不是两套客户端检测，而是服务端 deviceId 动态风控
+- 两条链路共用同一个活体 SDK（`CmftLiveMainActivity` / `CmftLiveLoadingActivity`）
+  与同一个爱加密 drisk（`NativeToolH.ncrs` 在 `CmftLiveMainActivity#onCreate:691` 调用）。
+- 失败轮次本地日志（`blackbox_trace_23483_20261231_093412.txt` + `native_log.txt`）：
+  `call ncirv orig=0 selfZero=1`、`direct ncirv ret=0`、8 个 drisk `()Z` 全 0、
+  `FORCE nmgc/ccr 1 -> 0`、`getPhoneRiskInfo` 四项全 false —— **本地风控已全绿**。
+- 同一台设备、同一版 `20261230ae`、同一个打卡认证，09:35 报双开而 09:37 即签退成功；
+  且 12-30 14:50 首次双开、14:52 复验成功的模式完全一致。说明「检测到应用双开」
+  并非客户端两条认证链路的差异，而是**服务端按 persistent `deviceId` 历史风险 + 时间/次数窗口
+  动态判定**（打卡接口触发更严，加班接口不查或阈值宽松，加班稳定过只是没撞上窗口）。
+- 客户端目前能做的只有避免继续喂失败样本（不要让 `ncirv orig=1` 上报）；
+  要彻底消除需隔离/更换客体 App 向上游上报的 `deviceId` 设备指纹，BlackBox 自身
+  未对 `deviceId` 做 hook（源码中无相关处理）。
+
+## 第五十层（2026-12-31 10:10 deviceId 隔离实现与版本自适应，build 20261231a）
+
+### 反编译结论（`com.iwhalecloud.nmc.oms.network.interceptor.b`）
+- 公共头 `deviceId` / `traceId` 及打卡表单 `deviceId` 均来自唯一源头 `utils.b.h(Context)`
+  （`device_prefs` 中持久化的 32 位 hex UUID，`f11136a` 为 jadx 重命名，DEX 真实字段名为 `a`）。
+- `X-SIGN` 签名串只取 `x-lx-*` 与 `x-b-auth` / `x-b-target-id` / `app-id`，
+  **`deviceId` 不参与验签**；`traceId = SHA256(deviceId + 时间)` 仅链路追踪。
+
+### 实现（新增 `Bcore/src/main/cpp/Hook/DeviceIdHook.cpp/.h`，接入 `Android.mk` 与 `DriskProbe::tick`）
+- 不依赖 ART Java 方法替换（黑盒 Java Hook 仅 Binder Proxy）：`utils.b.h()` 开头读静态缓存
+  String 字段，非空直接返回；心跳每秒把该字段改写为按 userId 派生的稳定 32 位 hex UUID
+  (`FNV-1a` 四轮，`blackbox.zcfw.device.v1.u<uid>`)，并守护防 App 回写。
+- `device_prefs.xml` 实测为爱加密**加密存储**，不写明文以免破坏原配置；只守护内存缓存。
+- **版本自适应**：优先尝试已知类 `com/iwhalecloud/nmc/oms/utils/b.h`；若类名/字段名变化，
+  扫 `/proc/self/maps` 的 `[anon:dalvik-DEX data]`，自写轻量 DEX 解析器按
+  `(Landroid/content/Context;)Ljava/lang/String;` + `const-string(device_uuid|device_prefs)`
+  + `sput-object` 反查目标类/方法/缓存字段。客体 App 升级混淆后仍可自动定位。
+- 心跳第一拍即尝试，不等 drisk 库加载；与 `20261230ae` 的 drisk 伪装正交，未改其逻辑。
+
+### 实测与结论
+- 自适应路径命中 `cls=com/iwhalecloud/nmc/oms/utils/b method=h field=a`，
+  `cache set ... fake=983007c93910b2ed516d5167ccb128f9 uid=0`，
+  `h() self-check=983007c93910b2ed516d5167ccb128f9 match=1`，0 次 `guard re-set`；
+  `call ncirv orig=0 selfZero=1`，本地 drisk 全 0。
+- **但端到端打卡仍报「设备风险检测异常：检测到应用双开」**（10:07、10:09 连续两轮）。
+  说明服务端双开判定**不只看 `deviceId`**，还绑定了 Android ID / IMEI / SensorsData `udid`
+  或历史设备指纹关联；`deviceId` 隔离是必要条件但不充分。下一步若继续需做
+  `AndroidIdProxy` / `IDeviceIdentifiersPolicyProxy` 等硬件指纹稳定伪值（方案第二层）。
+
+## 第五十一层（2026-12-31 11:14 硬件指纹按 userId 稳定伪值，build 20261231b）
+
+### 关键发现：哪些 Proxy 真正在干活
+- `AndroidIdProxy`、`DeviceIdProxy`、`ISettingsProviderProxy`、`ISettingsSystemProxy` 的
+  `getWho()` 均返回 `null`，在 `ClassInvocationStub.injectHook()` 首行直接 return —— **全是死代码**。
+- 实际生效的拦截点只有：
+  - `SystemProviderStub.invoke` 的 `"call"` 分支（`Settings.Secure.getString("android_id")`
+    走 `ContentProvider.call`，已有 `[SET] location_mode` 先例）；
+  - `IDeviceIdentifiersPolicyProxy.getSerialForPackage`（原返回全用户共用的 `md5(hostPkg)`）；
+  - `ITelephonyManagerProxy.realIdentityOrFallback`（原透传真 IMEI/IMSI/MEID）。
+
+### 实现
+- 新增 `Bcore/src/main/java/top/niunaijun/blackbox/utils/DeviceFingerprint.java`：
+  以 `BlackBoxCore.getUserId()` 为键，MD5 确定性派生 16 位 hex `androidId`、16 位大写 hex
+  `serial`、**15 位纯数字 + Luhn 校验** `imei`、**14 位大写 hex** `meid`、**46000 开头 15 位**
+  `imsi`，三者格式合法且互不相同（规避旧注释里"IMEI==IMSI==MEID 且非 15 位数字被企业服务端拒"）。
+- `SystemProviderStub`：`call` 参数含 `android_id`/`ANDROID_ID` 时返回 `DeviceFingerprint.androidId()`。
+- `IDeviceIdentifiersPolicyProxy`：`getSerialForPackage` 返回 `DeviceFingerprint.serial()`。
+- `ITelephonyManagerProxy`：`realIdentityOrFallback` 在 `DEV_FP_ISOLATE=true` 时按 `what` 返回
+  上述合法伪值（false 可一键回退透传真值）。
+
+### 实测与边界
+- trace `blackbox_trace_8007_20261231_111325.txt`：`[FP] android_id -> 058b88b4639caac1 uid=0`
+  两次命中且稳定，`[DEVID] h() self-check match=1`、drisk 全 0；
+- **打卡仍报「设备风险检测异常：检测到应用双开」**；本轮未见 `[FP] getImei` /
+  `getSerialForPackage` 命中（客体该流程未调用这些接口），且改 IMSI/IMEI 触发了一次
+  运营商「手机快捷登录授权确认」弹窗（最终通过）——属于副作用，`DEV_FP_ISOLATE` 可回退。
+- 结论：客户端侧已隔离 `deviceId` + `android_id` 两项主要上报因子，服务端双开判定仍命中，
+  说明存在**客户端不可见通道/历史关联**（爱加密云端 `ajmRiskCheck`、SensorsData `udid`、
+  账号+IP+历史设备指纹绑定等）。若要继续需抓服务端请求/响应解密内容定位具体风险字段，
+  或接受服务端风险冷却后复验通过。
+
+## 第五十二层（2026-12-31 11:32 设备身份全部回真机，build 20261231c）
+
+- 服务端 11:14:18 返回「您已经连续打卡失败超过5次，请调整一下，10分钟后再来」
+  （请求序列号 `c35f9bc4b1b34a7a9047f16023fb1cba`）——属按账号/设备的连续失败限流，
+  与设备信息真假无关，密集复测会把窗口不断后推。
+- 用户要求设备信息全部返回真机值以消除"伪 IMEI/Android ID 配真机 Build/IP"的交叉校验破绽
+  （外加伪 IMSI 触发运营商一键登录授权弹窗的副作用）。
+- 以开关回退（保留代码，便于日后恢复）：
+  - `DriskProbe.cpp`：`DRISK_DEVICE_ID_ISOLATE 0`（停用 `DeviceIdHook::tick`，`deviceId` 回 App 自身持久化值）
+  - `SystemProviderStub.java`：`DEV_FP_ISOLATE = false`（`android_id` 透传真机）
+  - `IDeviceIdentifiersPolicyProxy.java`：`DEV_FP_ISOLATE = false`（`getSerialForPackage` 改为 `method.invoke` 透传真机 serial，不再返回 `md5(hostPkg)`）
+  - `ITelephonyManagerProxy.java`：`DEV_FP_ISOLATE = false`（IMEI/IMSI/MEID/deviceId 透传真值）
+- 实机 `20261231c`：`SelfGuard rev=... real-device-id`，`[DEVID]` / `[FP]` 日志全消失；
+  相机修复与 drisk 全链路反多开伪装（`SelfGuard` + `DriskProbe`）保持不变。
+
+## 第五十三层（2026-12-31 13:52 "首轮双开、重试即过"规律定性）
+
+- 实机 `blackbox_trace_8550_20261231_135013.txt`（`20261231c`，设备身份全真）：
+  13:50:42 / 13:51:00 / 13:51:26 三次活体 `setup17 ret=0`、`quitCode=success isSafeENV=1`；
+  `call ncirv orig=0 selfZero=1`、`direct ncirv ret=0`、8 个 drisk `()Z` 全 0、
+  `[DEVID]`/`[FP]` 全无。首轮提交后服务端返回「检测到应用双开」，紧接着第二轮即打卡成功。
+- 与 12-30 14:50→14:52、12-31 09:35→09:37 完全同构；而 10:07/10:09 用假 deviceId 时
+  连续两轮都失败。
+- 定性：这不是客户端现场检测，也不再是设备信息不一致——**服务端按账号+真机指纹保存了
+  历史风险快照**（源自早前诊断轮次 `ncirv orig=1` 的上报）。每轮打卡提交都会携带最新
+  `ncirv=0` 并刷新服务端风险快照；首轮读到旧快照判双开，同轮提交把快照覆盖为安全值，
+  因此重试即过。换假 deviceId/android_id 反而使新 ID 无法覆盖挂在真机指纹上的旧快照，
+  这也是回真机后"首轮失败、重试成功"能稳定复现的原因。
+- 当前可用形态：遇到首轮双开直接点「重新验证」即可；等服务端历史风险自然过期后
+  首次即可通过。客户端无需再做设备身份伪装。

@@ -44,6 +44,7 @@ Hook/UnixFileSystemHook.cpp \
 Hook/BinderHook.cpp \
 Hook/CameraHook.cpp \
 Hook/DriskProbe.cpp \
+Hook/DeviceIdHook.cpp \
 Hook/BaseHook.cpp \
 JniHook/JniHook.cpp
 
